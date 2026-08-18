@@ -1,0 +1,9 @@
+[package]
+name = "mini-orderbook"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal limit order book with price-time priority matching — interview practice project"
+
+[dependencies]
+
+[dev-dependencies]
