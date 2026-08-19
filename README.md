@@ -45,6 +45,62 @@ cargo build       # 编译
 - [ ] cancel 改为 O(1)：维护 order id → 价位 的反向索引
 - [ ] 第 2 个月：把簿升级成事件驱动撮合引擎（独立仓库 matching-engine-rs）
 
+## 附录 A：订单类型术语表（TIF / 执行属性 / 条件联动）
+
+时间/有效期类（Time in Force）：
+
+| 缩写 | 英文全称 | 中文 | 语义 |
+|---|---|---|---|
+| IOC | Immediate or Cancel | 立即或取消 | 立即吃对面簿，没吃完的剩余量自动撤掉，绝不挂簿 |
+| FOK | Fill or Kill | 全成或全撤 | 要么立刻全部成交，要么整单取消，不允许部分成交 |
+| GTC | Good Till Cancel | 直到取消前有效 | 一直挂簿，直到手动撤单（当前实现的默认行为） |
+| GTD | Good Till Date | 指定时间前有效 | 挂簿到指定时间，超时自动撤 |
+| DAY | Day Order | 当日有效 | 收盘/会话结束自动撤 |
+
+执行属性类：
+
+| 术语 | 中文 | 语义 |
+|---|---|---|
+| Post-only | 只挂单 / passive-only | 只当 maker 提供流动性；若会立即成交则撤单（或改价），保证不吃单 |
+| Reduce-only | 只减仓 | 只允许减少现有持仓，不能开新仓 |
+| Iceberg | 冰山单 | 只展示一小部分量在簿上，成交后自动补量 |
+
+条件联动类（Contingency）：
+
+| 缩写 | 英文全称 | 中文 | 语义 |
+|---|---|---|---|
+| OCO | One Cancels the Other | 连带撤单 | 两单中一单成交，另一单自动撤（典型：止盈+止损挂一对 OCO） |
+| OTO | One Triggers the Other | 触发单 | 主单成交后，子单才被激活挂出 |
+| OUO | One Updates the Other | 连带更新 | 一单的量/价更新时，另一单同步更新 |
+
+在本仓库的实现落点（扩展任务）：
+
+- **IOC**：`match_against` 后剩余量走 `Terminal(Canceled)` 而非挂簿（当前 limit 分支会把剩余量挂簿，即默认 GTC）。
+- **FOK**：先对对面簿做不修改状态的预检查（可成交量 ≥ 订单量），够才进撮合，不够直接 `Terminal(Rejected)`。
+
+## 附录 B：并发通道分类（SPSC / MPSC）
+
+按"生产者/消费者数量"对队列（channel）的分类：
+
+| 缩写 | 英文全称 | 中文 | 特点 |
+|---|---|---|---|
+| SPSC | Single-Producer Single-Consumer | 单生产-单消费 | 约束最强、能跑得最快：可做成无锁环形缓冲（lock-free ring buffer）；LMAX Disruptor 是低延迟系统的标准形态 |
+| MPSC | Multi-Producer Single-Consumer | 多生产-单消费 | 最常见的事件汇聚形状：多个线程往里发，一个核心串行消费，天然避免消费端同步 |
+| SPMC | Single-Producer Multi-Consumer | 单生产-多消费 | 少见，一般用"广播/快照发布"实现 |
+| MPMC | Multi-Producer Multi-Consumer | 多生产-多消费 | 最通用但同步开销最大 |
+
+为什么这么分：生产/消费端越少，需要协调的并发方越少，锁就可以越少甚至无锁。
+所以低延迟系统会刻意把架构切成 SPSC 链路，而不是图省事用一个大 MPMC 队列。
+
+Rust 里的对应物（学习时直接上手摸）：
+
+- `std::sync::mpsc` —— 名字里的 mpsc 即 MPSC（标准库 channel）
+- `tokio::sync::mpsc` —— 异步版 MPSC
+- `crossbeam-channel` / `flume` —— 第三方库，支持 MPMC，性能更好
+
+对应到本项目：行情采集线程生产快照、撮合线程消费，是一条 SPSC；若风控、监控等多线程发事件、引擎单线程消费，则是 MPSC——
+Nautilus Trader 的 message bus 概念上正是"多方发、引擎串行处理"的形状（学习点第 4 题的快照发布方案即 SPMC 的实现方式）。
+
 ## 状态
 
 练习项目，初始骨架搭建于 2026-08；后续迭代提交见 git 历史。
