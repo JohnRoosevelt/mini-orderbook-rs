@@ -101,6 +101,35 @@ Rust 里的对应物（学习时直接上手摸）：
 对应到本项目：行情采集线程生产快照、撮合线程消费，是一条 SPSC；若风控、监控等多线程发事件、引擎单线程消费，则是 MPSC——
 Nautilus Trader 的 message bus 概念上正是"多方发、引擎串行处理"的形状（学习点第 4 题的快照发布方案即 SPMC 的实现方式）。
 
+## 附录 C：newtype 显式进出与整数安全算术（saturating / checked / wrapping）
+
+以 `spread()` 里的 `a.get().saturating_sub(b.get())` 为例，类型链是：
+
+```
+a: Price → .get() → u64
+b: Price → .get() → u64
+u64.saturating_sub(u64) → u64 → Price::new(...) 包回
+```
+
+- `.get()` 是给 newtype 自定义的取值方法（`pub const fn get(self) -> u64 { self.0 }`），
+  把 `Price` 外壳剥掉拿出裸 `u64`。newtype 不是 `u64` 本身，整数方法它没有，
+  必须先 `get()` 才能做算术——正是 newtype"显式进出"的设计，让每处单位换算都看得见。
+- `.saturating_sub()` 是 Rust 整数自带的饱和减法：正常相减，结果若小于 0 就停在 0。
+  正常行情 ask ≥ bid 得正数；万一数据异常（ask < bid），裸 `a - b` 在 `u64` 上下溢——
+  debug 构建 panic，release 构建回绕成天文数字，两种都是事故。
+
+整数算术"安全三兄弟"：
+
+| 方法 | 溢出行为 | 返回 |
+|---|---|---|
+| `saturating_sub` | 夹到下界/上界 | 普通值 |
+| `checked_sub` | 返回 `None` | `Option<u64>` |
+| `wrapping_sub` | 回绕 | 普通值 |
+
+选择：练习版选 saturating 是图省事且无害；真实系统更常见用 `checked_sub`
+把"ask 必须 ≥ bid"当不变量——那种情况下 0 也不是合法行情，返回 None 说明簿出问题了，应报警。
+面试能说出这个区别是加分点。
+
 ## 状态
 
 练习项目，初始骨架搭建于 2026-08；后续迭代提交见 git 历史。
