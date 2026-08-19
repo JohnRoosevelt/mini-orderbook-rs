@@ -2,10 +2,47 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-/// 价格用整数（最小 tick 单位）表示，避免浮点误差——真实系统的通用做法。
-pub type Price = u64;
-pub type Quantity = u64;
-pub type TimestampNs = u64;
+/// 价格：以最小 tick 为单位的整数，newtype 包装。
+///
+/// 为什么是 newtype 而不是 `type Price = u64`：
+/// 别名对编译器完全透明，参数传反了（数量当价格）不会报错；
+/// newtype 是独立类型，单位混传直接编译失败——
+/// 毫秒当纳秒、数量当价格，是真实交易系统的经典事故来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Price(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Quantity(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimestampNs(u64);
+
+impl Price {
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Quantity {
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl TimestampNs {
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -56,23 +93,19 @@ pub struct Reject {
 struct RestingOrder {
     id: u64,
     qty: Quantity,
-    #[allow(dead_code)]
-    ts: TimestampNs,
 }
 
-/// 一个价位：同价订单按到达时间排队（price-time priority 的"时间优先"）。
+/// 一个价位：同价订单按到达顺序排队（price-time priority 的"时间优先"）。
 struct PriceLevel {
-    price: Price,
     queue: VecDeque<RestingOrder>,
     live_qty: Quantity,
 }
 
 impl PriceLevel {
-    fn new(price: Price) -> Self {
+    fn new() -> Self {
         Self {
-            price,
             queue: VecDeque::new(),
-            live_qty: 0,
+            live_qty: Quantity::new(0),
         }
     }
 }
@@ -117,7 +150,7 @@ impl OrderBook {
 
     /// 提交订单，返回（成交列表, 拒单原因）。
     pub fn submit(&mut self, order: Order) -> (Vec<Fill>, Option<Reject>) {
-        if order.qty == 0 {
+        if order.qty.get() == 0 {
             let r = Reject {
                 order_id: order.client_order_id,
                 reason: "zero quantity".into(),
@@ -128,11 +161,11 @@ impl OrderBook {
         }
 
         match order.order_type {
-            // 市价单：不吃限价、只吃挂单；对面为空则拒单（练习版不做回退保护）。
+            // 市价单：只吃挂单；对面为空则拒单（练习版不做回退保护）。
             OrderType::Market => {
                 let opposite_has_qty = match order.side {
-                    Side::Buy => self.asks.levels.values().any(|l| l.live_qty > 0),
-                    Side::Sell => self.bids.levels.values().any(|l| l.live_qty > 0),
+                    Side::Buy => self.asks.levels.values().any(|l| l.live_qty.get() > 0),
+                    Side::Sell => self.bids.levels.values().any(|l| l.live_qty.get() > 0),
                 };
                 if !opposite_has_qty {
                     let r = Reject {
@@ -143,8 +176,9 @@ impl OrderBook {
                         .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Rejected));
                     return (vec![], Some(r));
                 }
-                let (fills, remaining) = self.match_against(order.side, order.client_order_id, None, order.qty);
-                let status = if remaining == 0 {
+                let (fills, remaining) =
+                    self.match_against(order.side, order.client_order_id, None, order.qty);
+                let status = if remaining.get() == 0 {
                     OrderStatus::Filled
                 } else {
                     // 真实系统里市价单剩余量会被撤掉（不做 partial-market 挂单）
@@ -158,24 +192,13 @@ impl OrderBook {
                 let limit = order.price.expect("limit order must carry a price");
                 let (fills, remaining) =
                     self.match_against(order.side, order.client_order_id, Some(limit), order.qty);
-                if remaining == 0 {
+                if remaining.get() == 0 {
                     self.orders
                         .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Filled));
                     (fills, None)
-                } else if fills.is_empty() {
-                    // 未成交，整单挂簿
-                    self.rest(order.side, order.client_order_id, limit, remaining, order.ts);
-                    self.orders.insert(
-                        order.client_order_id,
-                        OrderState::Resting {
-                            side: order.side,
-                            remaining,
-                        },
-                    );
-                    (fills, None)
                 } else {
-                    // 部分成交，剩余挂簿
-                    self.rest(order.side, order.client_order_id, limit, remaining, order.ts);
+                    // 未成交或部分成交的剩余量挂簿
+                    self.rest(order.side, order.client_order_id, limit, remaining);
                     self.orders.insert(
                         order.client_order_id,
                         OrderState::Resting {
@@ -195,7 +218,6 @@ impl OrderBook {
             Some(OrderState::Resting { side, .. }) => *side,
             _ => return false,
         };
-        // 找到该订单所在价位并移除
         let book = match side {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
@@ -213,7 +235,7 @@ impl OrderBook {
             let level = book.levels.get_mut(&price).expect("just located");
             if let Some(pos) = level.queue.iter().position(|o| o.id == client_order_id) {
                 let o = level.queue.remove(pos).expect("position exists");
-                level.live_qty = level.live_qty.saturating_sub(o.qty);
+                level.live_qty = Quantity::new(level.live_qty.get() - o.qty.get());
             }
             level.queue.is_empty()
         };
@@ -235,7 +257,7 @@ impl OrderBook {
 
     pub fn spread(&self) -> Option<Price> {
         match (self.best_bid(), self.best_ask()) {
-            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            (Some(b), Some(a)) => Some(Price::new(a.get().saturating_sub(b.get()))),
             _ => None,
         }
     }
@@ -249,7 +271,7 @@ impl OrderBook {
         let it = book
             .levels
             .iter()
-            .filter(|(_, l)| l.live_qty > 0)
+            .filter(|(_, l)| l.live_qty.get() > 0)
             .map(|(p, l)| (*p, l.live_qty));
         match side {
             Side::Buy => it.rev().collect(),
@@ -259,7 +281,7 @@ impl OrderBook {
 
     pub fn status(&self, client_order_id: u64) -> Option<OrderStatus> {
         match self.orders.get(&client_order_id) {
-            Some(OrderState::Resting { remaining, .. }) => Some(if *remaining > 0 {
+            Some(OrderState::Resting { remaining, .. }) => Some(if remaining.get() > 0 {
                 OrderStatus::Accepted
             } else {
                 OrderStatus::Filled
@@ -287,7 +309,7 @@ impl OrderBook {
 
         let mut prices_to_visit = Vec::new();
         for (&price, level) in book.levels.iter() {
-            if level.live_qty == 0 {
+            if level.live_qty.get() == 0 {
                 continue;
             }
             match (side, limit) {
@@ -299,19 +321,19 @@ impl OrderBook {
         }
 
         for price in prices_to_visit {
-            if qty == 0 {
+            if qty.get() == 0 {
                 break;
             }
             let mut level = book.levels.remove(&price).expect("visited level exists");
-            while qty > 0 {
+            while qty.get() > 0 {
                 let Some(front) = level.queue.front_mut() else { break };
-                let traded = qty.min(front.qty);
-                front.qty -= traded;
-                level.live_qty -= traded;
-                qty -= traded;
+                let traded = Quantity::new(qty.get().min(front.qty.get()));
+                front.qty = Quantity::new(front.qty.get() - traded.get());
+                level.live_qty = Quantity::new(level.live_qty.get() - traded.get());
+                qty = Quantity::new(qty.get() - traded.get());
                 let resting_id = front.id;
                 let new_qty = front.qty;
-                let filled = new_qty == 0;
+                let filled = new_qty.get() == 0;
                 fills.push(Fill {
                     aggressor_id,
                     resting_id,
@@ -335,17 +357,14 @@ impl OrderBook {
         (fills, qty)
     }
 
-    fn rest(&mut self, side: Side, id: u64, price: Price, qty: Quantity, ts: TimestampNs) {
+    fn rest(&mut self, side: Side, id: u64, price: Price, qty: Quantity) {
         let book = match side {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
         };
-        let level = book
-            .levels
-            .entry(price)
-            .or_insert_with(|| PriceLevel::new(price));
-        level.queue.push_back(RestingOrder { id, qty, ts });
-        level.live_qty += qty;
+        let level = book.levels.entry(price).or_insert_with(PriceLevel::new);
+        level.queue.push_back(RestingOrder { id, qty });
+        level.live_qty = Quantity::new(level.live_qty.get() + qty.get());
     }
 }
 
@@ -353,25 +372,25 @@ impl OrderBook {
 mod tests {
     use super::*;
 
-    fn limit(id: u64, side: Side, price: Price, qty: Quantity, ts: u64) -> Order {
+    fn limit(id: u64, side: Side, price: u64, qty: u64, ts: u64) -> Order {
         Order {
             client_order_id: id,
             side,
             order_type: OrderType::Limit,
-            price: Some(price),
-            qty,
-            ts,
+            price: Some(Price::new(price)),
+            qty: Quantity::new(qty),
+            ts: TimestampNs::new(ts),
         }
     }
 
-    fn market(id: u64, side: Side, qty: Quantity) -> Order {
+    fn market(id: u64, side: Side, qty: u64) -> Order {
         Order {
             client_order_id: id,
             side,
             order_type: OrderType::Market,
             price: None,
-            qty,
-            ts: 0,
+            qty: Quantity::new(qty),
+            ts: TimestampNs::new(0),
         }
     }
 
@@ -380,10 +399,10 @@ mod tests {
         let mut ob = OrderBook::new();
         ob.submit(limit(1, Side::Buy, 100, 10, 1));
         ob.submit(limit(2, Side::Sell, 101, 20, 2));
-        assert_eq!(ob.best_bid(), Some(100));
-        assert_eq!(ob.best_ask(), Some(101));
-        assert_eq!(ob.spread(), Some(1));
-        assert_eq!(ob.depth(Side::Sell), vec![(101, 20)]);
+        assert_eq!(ob.best_bid(), Some(Price::new(100)));
+        assert_eq!(ob.best_ask(), Some(Price::new(101)));
+        assert_eq!(ob.spread(), Some(Price::new(1)));
+        assert_eq!(ob.depth(Side::Sell), vec![(Price::new(101), Quantity::new(20))]);
     }
 
     #[test]
@@ -396,12 +415,22 @@ mod tests {
         assert_eq!(
             fills,
             vec![
-                Fill { aggressor_id: 3, resting_id: 1, price: 101, qty: 30 },
-                Fill { aggressor_id: 3, resting_id: 2, price: 102, qty: 10 },
+                Fill {
+                    aggressor_id: 3,
+                    resting_id: 1,
+                    price: Price::new(101),
+                    qty: Quantity::new(30)
+                },
+                Fill {
+                    aggressor_id: 3,
+                    resting_id: 2,
+                    price: Price::new(102),
+                    qty: Quantity::new(10)
+                },
             ]
         );
         assert_eq!(ob.status(3), Some(OrderStatus::Filled));
-        assert_eq!(ob.depth(Side::Sell), vec![(102, 10)]);
+        assert_eq!(ob.depth(Side::Sell), vec![(Price::new(102), Quantity::new(10))]);
     }
 
     #[test]
@@ -411,9 +440,17 @@ mod tests {
         // 买方限价更高，但以挂单方价格 100 成交（price priority）
         let (fills, rej) = ob.submit(limit(2, Side::Buy, 105, 80, 2));
         assert!(rej.is_none());
-        assert_eq!(fills, vec![Fill { aggressor_id: 2, resting_id: 1, price: 100, qty: 50 }]);
+        assert_eq!(
+            fills,
+            vec![Fill {
+                aggressor_id: 2,
+                resting_id: 1,
+                price: Price::new(100),
+                qty: Quantity::new(50)
+            }]
+        );
         // 剩余 30 挂在 105
-        assert_eq!(ob.best_bid(), Some(105));
+        assert_eq!(ob.best_bid(), Some(Price::new(105)));
         assert_eq!(ob.status(2), Some(OrderStatus::Accepted));
     }
 

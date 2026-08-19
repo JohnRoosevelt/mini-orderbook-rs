@@ -12,7 +12,8 @@ cargo build       # 编译
 
 ## 设计要点（面试能讲清楚这些才算过关）
 
-- **价格为整数**：`Price = u64`，以最小 tick 为单位，避免浮点误差——真实撮合系统的通用做法。
+- **价格 newtype**：`Price(u64)` 而非裸 `u64` 或透明别名——单位混传（数量当价格、毫秒当纳秒）直接编译失败；
+  内部仍是最小 tick 整数表示，避免浮点误差——真实撮合系统的通用做法。
 - **BTreeMap<Price, PriceLevel>**：价格天然有序，买侧取 `next_back()`、卖侧取 `next()` 即得最优价。
 - **VecDeque 做时间队列**：同价位先进先出，即 price-time priority 的"时间优先"。
 - **吃单逻辑**：aggressor 按限价过滤可成交价位（买只吃 ≤ 限价的卖单），成交价取**挂单方**价格。
@@ -28,6 +29,7 @@ cargo build       # 编译
 
 ## 扩展 TODO（我自己的迭代任务）
 
+- [x] Price/Quantity/TimestampNs 从别名升级为 newtype（类型级防单位混传）
 - [ ] 加 IOC / FOK / post-only 订单类型（Nautilus Trader 的 Features 列表可当需求清单）
 - [ ] 用 criterion 做基准：单次 submit 延迟、10 万单吞吐
 - [ ] cancel 改为 O(1)：维护 order id → 价位 的反向索引
