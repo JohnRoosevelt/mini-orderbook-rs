@@ -357,6 +357,15 @@ impl OrderBook {
         (fills, qty)
     }
 
+    /// 把订单（或其剩余量）挂进簿中，成为 resting 单。
+    ///
+    /// 调用时机：limit 单撮合后仍有剩余量（或完全没成交）时由 `submit` 调用。
+    /// 步骤：
+    /// 1. 按 side 选买簿/卖簿（`&mut` 借用，独占修改）；
+    /// 2. `entry(price).or_insert_with(...)`：该价位已有队列就取出来，
+    ///    没有就现场建一个空价位——一次查找完成"有则取、无则建"；
+    /// 3. `push_back`：新单排到同价位队尾，保证时间优先（FIFO）；
+    /// 4. 同步累加 `live_qty` 缓存——凡改簿必同步它，不变量靠测试钉住。
     fn rest(&mut self, side: Side, id: u64, price: Price, qty: Quantity) {
         let book = match side {
             Side::Buy => &mut self.bids,
