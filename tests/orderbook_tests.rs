@@ -10,6 +10,8 @@ fn limit(id: u64, side: Side, price: u64, qty: u64, ts: u64) -> Order {
         order_type: OrderType::Limit,
         price: Some(Price::new(price)),
         qty: Quantity::new(qty),
+        tif: TimeInForce::Gtc,
+        post_only: false,
         ts: TimestampNs::new(ts),
     }
 }
@@ -21,6 +23,8 @@ fn market(id: u64, side: Side, qty: u64) -> Order {
         order_type: OrderType::Market,
         price: None,
         qty: Quantity::new(qty),
+        tif: TimeInForce::Gtc,
+        post_only: false,
         ts: TimestampNs::new(0),
     }
 }
@@ -158,5 +162,114 @@ fn market_sell_walks_bid_levels_from_top() {
 fn zero_qty_is_rejected() {
     let mut ob = OrderBook::new();
     let (_, rej) = ob.submit(limit(1, Side::Buy, 100, 0, 1));
+    assert!(rej.is_some());
+}
+
+fn with_tif(mut o: Order, tif: TimeInForce) -> Order {
+    o.tif = tif;
+    o
+}
+
+fn with_post_only(mut o: Order) -> Order {
+    o.post_only = true;
+    o
+}
+
+#[test]
+fn ioc_partial_fill_rest_canceled() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    let (fills, rej) = ob.submit(with_tif(limit(2, Side::Buy, 100, 25, 2), TimeInForce::Ioc));
+    assert!(rej.is_none());
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].qty, Quantity::new(10));
+    assert_eq!(ob.status(2), Some(OrderStatus::PartiallyFilled));
+    // 剩余 15 作废，绝不挂簿
+    assert_eq!(ob.best_bid(), None);
+}
+
+#[test]
+fn ioc_zero_fill_is_canceled_not_rested() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    // 限价 99 无可成交价位：零成交也要"立即取消"而非拒单
+    let (fills, rej) = ob.submit(with_tif(limit(2, Side::Buy, 99, 5, 2), TimeInForce::Ioc));
+    assert!(rej.is_none());
+    assert!(fills.is_empty());
+    assert_eq!(ob.status(2), Some(OrderStatus::PartiallyFilled));
+    assert_eq!(ob.best_bid(), None);
+}
+
+#[test]
+fn ioc_full_fill_is_filled() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    let (_, rej) = ob.submit(with_tif(limit(2, Side::Buy, 100, 10, 2), TimeInForce::Ioc));
+    assert!(rej.is_none());
+    assert_eq!(ob.status(2), Some(OrderStatus::Filled));
+}
+
+#[test]
+fn fok_insufficient_qty_rejected_without_touching_book() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    let (fills, rej) = ob.submit(with_tif(limit(2, Side::Buy, 100, 25, 2), TimeInForce::Fok));
+    assert!(fills.is_empty());
+    assert!(rej.is_some());
+    assert_eq!(ob.status(2), Some(OrderStatus::Rejected));
+    // 拒单不得扰动簿：maker 单完好
+    assert_eq!(ob.best_ask(), Some(Price::new(100)));
+    assert_eq!(ob.status(1), Some(OrderStatus::Accepted));
+}
+
+#[test]
+fn fok_exact_qty_fills_fully() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    let (fills, rej) = ob.submit(with_tif(limit(2, Side::Buy, 100, 10, 2), TimeInForce::Fok));
+    assert!(rej.is_none());
+    assert_eq!(fills.len(), 1);
+    assert_eq!(ob.status(2), Some(OrderStatus::Filled));
+}
+
+#[test]
+fn fok_empty_book_rejected() {
+    let mut ob = OrderBook::new();
+    let (fills, rej) = ob.submit(with_tif(limit(1, Side::Buy, 100, 10, 1), TimeInForce::Fok));
+    assert!(fills.is_empty());
+    assert!(rej.is_some());
+}
+
+#[test]
+fn post_only_crossing_rejected() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    // 买 post-only 限价 100 会立即成交，违背 maker-only，拒单
+    let (fills, rej) = ob.submit(with_post_only(limit(2, Side::Buy, 100, 5, 2)));
+    assert!(fills.is_empty());
+    assert!(rej.is_some());
+    assert_eq!(ob.status(2), Some(OrderStatus::Rejected));
+    assert_eq!(ob.status(1), Some(OrderStatus::Accepted));
+}
+
+#[test]
+fn post_only_non_crossing_rests() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    // 买 post-only 限价 99 不交叉，正常挂簿
+    let (fills, rej) = ob.submit(with_post_only(limit(2, Side::Buy, 99, 5, 2)));
+    assert!(fills.is_empty());
+    assert!(rej.is_none());
+    assert_eq!(ob.status(2), Some(OrderStatus::Accepted));
+    assert_eq!(ob.best_bid(), Some(Price::new(99)));
+}
+
+#[test]
+fn post_only_market_rejected() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Sell, 100, 10, 1));
+    // 市价单必吃单，与 post-only 语义冲突，直接拒
+    let (fills, rej) = ob.submit(with_post_only(market(2, Side::Buy, 5)));
+    assert!(fills.is_empty());
     assert!(rej.is_some());
 }

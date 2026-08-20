@@ -41,7 +41,7 @@ cargo build       # 编译
 
 - [x] Price/Quantity/TimestampNs 从别名升级为 newtype（类型级防单位混传）
 - [x] Instrument 元数据 + 定点边界换算（price/qty 人类浮点 ↔ 引擎整数、tick 对齐）
-- [ ] 加 IOC / FOK / post-only 订单类型（Nautilus Trader 的 Features 列表可当需求清单）
+- [x] 加 IOC / FOK / post-only 订单类型（Nautilus Trader 的 Features 列表可当需求清单）
 - [ ] 用 criterion 做基准：单次 submit 延迟、10 万单吞吐
 - [ ] cancel 改为 O(1)：维护 order id → 价位 的反向索引
 - [ ] 第 2 个月：把簿升级成事件驱动撮合引擎（独立仓库 matching-engine-rs）
@@ -74,10 +74,12 @@ cargo build       # 编译
 | OTO | One Triggers the Other | 触发单 | 主单成交后，子单才被激活挂出 |
 | OUO | One Updates the Other | 连带更新 | 一单的量/价更新时，另一单同步更新 |
 
-在本仓库的实现落点（扩展任务）：
+在本仓库的实现落点（`Order.tif` / `Order.post_only`，均有集成测试钉住）：
 
-- **IOC**：`match_against` 后剩余量走 `Terminal(Canceled)` 而非挂簿（当前 limit 分支会把剩余量挂簿，即默认 GTC）。
-- **FOK**：先对对面簿做不修改状态的预检查（可成交量 ≥ 订单量），够才进撮合，不够直接 `Terminal(Rejected)`。
+- **IOC**：`match_against` 后剩余量走 `Terminal(PartiallyFilled)` 作废撤销、绝不挂簿；零成交时同样"立即取消"（不视为拒单）。
+- **FOK**：预检 `available_qty(side, limit) >= qty`，够才撮合，不够直接 `Terminal(Rejected)`，不扰动簿。
+- **post-only**：预检 `crossable_levels` 为空才放行；会交叉（立即成交）或市价单直接拒。
+- **GTC**：默认，剩余量挂簿直到撤单。
 
 ## 附录 B：并发通道分类（SPSC / MPSC）
 

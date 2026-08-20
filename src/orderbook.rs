@@ -59,13 +59,24 @@ pub enum Side {
     Sell,
 }
 
-/// 订单类型（练习版；IOC/FOK 等扩展见 README TODO）。
+/// 订单类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderType {
-    /// 市价单：只吃单、不挂簿。
+    /// 市价单：只吃单、不挂簿（天然立即或取消，TIF 无额外效果）。
     Market,
-    /// 限价单：限价内吃单，剩余量挂簿（默认 GTC）。
+    /// 限价单：限价内吃单，剩余量处理由 `tif` 决定（GTC 挂簿 / IOC 撤销）。
     Limit,
+}
+
+/// 订单有效期/执行修饰（Time in Force），术语表见 README 附录 A。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeInForce {
+    /// Good Till Cancel：剩余量挂簿直到撤单（默认）。
+    Gtc,
+    /// Immediate or Cancel：立即吃单，剩余量作废撤销、绝不挂簿。
+    Ioc,
+    /// Fill or Kill：要么整单立即全成，要么整单拒掉，不允许部分成交。
+    Fok,
 }
 
 /// 对外状态标签（与内部台账 OrderState 的映射见 `status()`）。
@@ -73,7 +84,7 @@ pub enum OrderType {
 pub enum OrderStatus {
     /// 在簿上挂着（由 Resting + remaining > 0 现场推导）。
     Accepted,
-    /// 市价单部分成交、剩余作废（练习版语义）。
+    /// 部分成交、剩余作废（市价单 / IOC 的语义）。
     PartiallyFilled,
     /// 完全成交。
     Filled,
@@ -96,6 +107,10 @@ pub struct Order {
     pub price: Option<Price>,
     /// 委托量。
     pub qty: Quantity,
+    /// 有效期修饰；对市价单无额外效果（市价本身即立即或取消）。
+    pub tif: TimeInForce,
+    /// post-only：只当 maker 提供流动性；若会与簿交叉（立即成交）则拒单。
+    pub post_only: bool,
     /// 到达时间戳。注意练习版"时间优先"实际由 submit 调用顺序决定，
     /// ts 是信息字段；真实系统以网关打戳排序。
     pub ts: TimestampNs,
@@ -208,31 +223,25 @@ impl OrderBook {
         // 预检 1：零量直接拒单。真实系统这里是一整排检查
         // （tick 对齐、限额、会话状态等），台账同步记 Rejected。
         if order.qty.get() == 0 {
-            let r = Reject {
-                order_id: order.client_order_id,
-                reason: "zero quantity".into(),
-            };
-            self.orders
-                .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Rejected));
-            return (vec![], Some(r));
+            return self.reject(order.client_order_id, "zero quantity");
         }
 
         match order.order_type {
             // 市价单路径：只吃单、绝不挂簿。
             OrderType::Market => {
                 // 预检 2：对面空簿拒单——没有可吃量的市价单不能进场。
-                let opposite_has_qty = match order.side {
-                    Side::Buy => self.asks.levels.values().any(|l| l.live_qty.get() > 0),
-                    Side::Sell => self.bids.levels.values().any(|l| l.live_qty.get() > 0),
-                };
-                if !opposite_has_qty {
-                    let r = Reject {
-                        order_id: order.client_order_id,
-                        reason: "market order against empty book".into(),
-                    };
-                    self.orders
-                        .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Rejected));
-                    return (vec![], Some(r));
+                if self.crossable_levels(order.side, None).is_empty() {
+                    return self.reject(order.client_order_id, "market order against empty book");
+                }
+                // 预检 3：post-only 必须不吃单，市价单必吃，直接拒。
+                if order.post_only {
+                    return self.reject(order.client_order_id, "post-only market order");
+                }
+                // 预检 4：FOK 要求整单立即可成。
+                if order.tif == TimeInForce::Fok
+                    && self.available_qty(order.side, None) < order.qty
+                {
+                    return self.reject(order.client_order_id, "FOK cannot fill fully");
                 }
                 // limit=None 撮合：不限价，按对面最优价顺序吃。
                 let (fills, remaining) =
@@ -247,11 +256,21 @@ impl OrderBook {
                     .insert(order.client_order_id, OrderState::Terminal(status));
                 (fills, None)
             }
-            // 限价单路径：限价内吃单，剩余量挂簿（默认 GTC）。
+            // 限价单路径：限价内吃单，剩余量处理由 tif/post_only 决定。
             OrderType::Limit => {
                 // 限价单必须带价。练习版用 Option + expect；
                 // 更严格的建模是把市价/限价拆成两种结构体，让错配无法表示。
                 let limit = order.price.expect("limit order must carry a price");
+                // 预检 3：post-only 不得与簿交叉——会立即成交就违背 maker-only。
+                if order.post_only && !self.crossable_levels(order.side, Some(limit)).is_empty() {
+                    return self.reject(order.client_order_id, "post-only would cross book");
+                }
+                // 预检 4：FOK 要求整单立即可成，否则整单拒掉（不允许部分成交）。
+                if order.tif == TimeInForce::Fok
+                    && self.available_qty(order.side, Some(limit)) < order.qty
+                {
+                    return self.reject(order.client_order_id, "FOK cannot fill fully");
+                }
                 // 撮合：只吃限价内可成交的价位。
                 let (fills, remaining) =
                     self.match_against(order.side, order.client_order_id, Some(limit), order.qty);
@@ -260,8 +279,15 @@ impl OrderBook {
                     self.orders
                         .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Filled));
                     (fills, None)
+                } else if order.tif == TimeInForce::Ioc {
+                    // IOC：剩余量作废撤销、绝不挂簿（零成交时即"立即取消"）。
+                    self.orders.insert(
+                        order.client_order_id,
+                        OrderState::Terminal(OrderStatus::PartiallyFilled),
+                    );
+                    (fills, None)
                 } else {
-                    // 未成交/部分成交：剩余量挂簿，并在台账登记 Resting
+                    // GTC：未成交/部分成交：剩余量挂簿，并在台账登记 Resting
                     // （簿与台账是双份存放，这里必须同步一致）。
                     self.rest(order.side, order.client_order_id, limit, remaining);
                     self.orders.insert(
@@ -369,6 +395,51 @@ impl OrderBook {
 
     // ---- 内部 ----
 
+    /// 统一拒单：台账记 Rejected，返回（无成交, 拒单原因）。
+    fn reject(&mut self, order_id: u64, reason: &str) -> (Vec<Fill>, Option<Reject>) {
+        self.orders
+            .insert(order_id, OrderState::Terminal(OrderStatus::Rejected));
+        (
+            vec![],
+            Some(Reject {
+                order_id,
+                reason: reason.into(),
+            }),
+        )
+    }
+
+    /// 只读范围查询：aggressor 在限价内可成交的价位（含空价位需调用方过滤），
+    /// 成交顺序 = 返回顺序（买方升序吃最便宜、卖方降序吃最高价）。
+    /// limit=None 表示不限价（市价单），返回对面全部价位。
+    fn crossable_levels(&self, side: Side, limit: Option<Price>) -> Vec<Price> {
+        let book = match side {
+            Side::Buy => &self.asks,
+            Side::Sell => &self.bids,
+        };
+        match (side, limit) {
+            (Side::Buy, Some(l)) => book.levels.range(..=l).map(|(&p, _)| p).collect(),
+            (Side::Sell, Some(l)) => book.levels.range(l..).map(|(&p, _)| p).rev().collect(),
+            (Side::Buy, None) => book.levels.range(..).map(|(&p, _)| p).collect(),
+            (Side::Sell, None) => book.levels.range(..).map(|(&p, _)| p).rev().collect(),
+        }
+    }
+
+    /// 限价内可成交总量 = 各非空价位 live_qty 之和（FOK 预检查用）。
+    fn available_qty(&self, side: Side, limit: Option<Price>) -> Quantity {
+        let book = match side {
+            Side::Buy => &self.asks,
+            Side::Sell => &self.bids,
+        };
+        let total: u64 = self
+            .crossable_levels(side, limit)
+            .iter()
+            .filter_map(|p| book.levels.get(p))
+            .filter(|lv| lv.live_qty.get() > 0)
+            .map(|lv| lv.live_qty.get())
+            .sum();
+        Quantity::new(total)
+    }
+
     /// 以 aggressor 身份吃对面挂单。limit=None 表示市价（不限价）。
     fn match_against(
         &mut self,
@@ -378,43 +449,22 @@ impl OrderBook {
         mut qty: Quantity,
     ) -> (Vec<Fill>, Quantity) {
         let mut fills = Vec::new();
+
+        // 可成交价位在不可变借用块内圈出（块结束后借用归还），
+        // 下面取 book 的可变借用才不会冲突（学习点 3 的同款思路）。
+        let prices_to_visit: Vec<Price> = {
+            let book = match side {
+                Side::Buy => &self.asks,
+                Side::Sell => &self.bids,
+            };
+            self.crossable_levels(side, limit)
+                .into_iter()
+                .filter(|p| book.levels.get(p).map_or(false, |lv| lv.live_qty.get() > 0))
+                .collect()
+        };
         let book = match side {
             Side::Buy => &mut self.asks,
             Side::Sell => &mut self.bids,
-        };
-
-        // 用 range 把可成交价位直接圈出来，代替旧版"全量遍历 + 超限 break"：
-        // - 买方吃卖单：可成交 = 卖价 ≤ 限价，range(..=l) 升序即"从最便宜吃起"；
-        // - 卖方吃买单：可成交 = 买价 ≥ 限价，range(l..) 升序，rev() 后从最高价吃起；
-        // - 市价单：range(..) 全区间，按对面最优价顺序吃。
-        // collect 成 Vec 后借用结束，下面才能可变地改 book。
-        let prices_to_visit: Vec<Price> = match (side, limit) {
-            (Side::Buy, Some(l)) => book
-                .levels
-                .range(..=l)
-                .filter(|(_, lv)| lv.live_qty.get() > 0)
-                .map(|(&p, _)| p)
-                .collect(),
-            (Side::Sell, Some(l)) => book
-                .levels
-                .range(l..)
-                .filter(|(_, lv)| lv.live_qty.get() > 0)
-                .map(|(&p, _)| p)
-                .rev()
-                .collect(),
-            (Side::Buy, None) => book
-                .levels
-                .range(..)
-                .filter(|(_, lv)| lv.live_qty.get() > 0)
-                .map(|(&p, _)| p)
-                .collect(),
-            (Side::Sell, None) => book
-                .levels
-                .range(..)
-                .filter(|(_, lv)| lv.live_qty.get() > 0)
-                .map(|(&p, _)| p)
-                .rev()
-                .collect(),
         };
 
         // ---- 执行阶段：按收集顺序逐价位吃单 ----
