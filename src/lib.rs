@@ -1,4 +1,4 @@
-//! mini-orderbook-rs —— 极简限价订单簿，面试练习项目。
+//! mini-orderbook-rs —— 极简限价订单簿，Rust 交易撮合练习项目。
 //!
 //! 目标：用最小的代码量演示真实撮合引擎的核心机制：
 //! - price-time priority（价格优先、时间优先）
@@ -17,4 +17,6 @@ pub mod types;
 
 pub use instrument::Instrument;
 pub use orderbook::OrderBook;
-pub use types::{Fill, Order, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce, TimestampNs};
+pub use types::{
+    Fill, Order, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce, TimestampNs,
+};

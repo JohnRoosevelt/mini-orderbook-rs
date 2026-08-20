@@ -1,8 +1,9 @@
 //! 订单簿写操作状态机：submit 预检、撮合、挂簿、撤单。
 //! 与 `super` 的只读查询对称——这里掌握簿的全部可变权力。
+//! 同价队列是侵入式双向链表，成交/撤单出队均为 O(1) 指针操作。
 
 use crate::types::{Fill, Order, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce};
-use super::{OrderBook, OrderState, PriceLevel, RestingOrder};
+use super::{NodeId, OrderBook, OrderState};
 
 /// 提交订单，订单生命周期的入口：预检 -> 撮合 -> 挂簿。
 /// 返回（成交列表, 拒单原因）互斥：被拒则不产生任何成交。
@@ -70,14 +71,16 @@ pub fn submit(ob: &mut OrderBook, order: Order) -> (Vec<Fill>, Option<Reject>) {
                 );
                 (fills, None)
             } else {
-                // GTC：未成交/部分成交：剩余量挂簿，并在台账登记 Resting
-                // （簿与台账是双份存放，这里必须同步一致）。
-                rest(ob, order.side, order.client_order_id, limit, remaining);
+                // GTC：未成交/部分成交：剩余量挂簿，并在台账登记 Resting。
+                // 挂簿返回的节点下标存入台账——Resting 从此就是反向索引：
+                // 簿与台账是同一状态的两份投影，这里必须同步一致。
+                let node = rest(ob, order.side, order.client_order_id, limit, remaining);
                 ob.orders.insert(
                     order.client_order_id,
                     OrderState::Resting {
                         side: order.side,
-                        remaining,
+                        price: limit,
+                        node,
                     },
                 );
                 (fills, None)
@@ -87,66 +90,39 @@ pub fn submit(ob: &mut OrderBook, order: Order) -> (Vec<Fill>, Option<Reject>) {
 }
 
 /// 撤单。仅对仍挂在簿上的订单有效，返回是否成功。
-/// 流程：查台账定侧 -> 定位价位 -> 出队 -> 同步聚合量 -> 清理空价位 -> 台账终态。
+/// 全程 O(1)：台账定侧 → 反向索引直接拿价位与节点 → 链表 O(1) 摘除 → 台账终态。
+/// 不再扫簿——这是侵入式链表 + 反向索引的完整收益。
 pub fn cancel(ob: &mut OrderBook, client_order_id: u64) -> bool {
     // 1. 查台账：只有 Resting 可撤；终态（已成交/已拒/已撤/未知）一律 false——
     //    即状态机"终态无出口"，重复撤单因此天然失败。
-    let side = match ob.orders.get(&client_order_id) {
-        Some(OrderState::Resting { side, .. }) => *side,
-        _ => return false,
+    //    Resting 自带 side/price/node，撤单所需的一切都在这一跳里。
+    let Some(OrderState::Resting { side, price, node }) = ob.orders.remove(&client_order_id) else {
+        return false;
     };
-    // 2. 用台账里记的 side 选要操作的簿侧。
+    // 2. 用 side 选簿，直接到价位摘节点：改两个指针 + 扣 live_qty +
+    //    空价位清理 + 归还槽位，全在 unlink 内完成。
     let book = match side {
         Side::Buy => &mut ob.bids,
         Side::Sell => &mut ob.asks,
     };
-    // 3. 定位含该订单的价位。练习版线性扫价位 O(价位数)；
-    //    真实系统维护 order id -> 价位 的反向索引，cancel 做到 O(log n)。
-    let price_opt = book
-        .levels
-        .iter()
-        .find(|(_, l)| l.queue.iter().any(|o| o.id == client_order_id))
-        .map(|(&p, _)| p);
-    let Some(price) = price_opt else {
-        return false;
-    };
-    // 4. 从队列移除该单并同步扣 live_qty；块表达式返回"价位是否变空"，
-    //    交给下一步决定是否清理价位。
-    let empty = {
-        let level = book.levels.get_mut(&price).expect("just located");
-        if let Some(pos) = level.queue.iter().position(|o| o.id == client_order_id) {
-            let o = level.queue.remove(pos).expect("position exists");
-            level.live_qty = Quantity::new(level.live_qty.get() - o.qty.get());
-        }
-        level.queue.is_empty()
-    };
-    // 5. 空价位从簿里删除，维护"簿中无空价位"不变量（与 match_against 一致）。
-    if empty {
-        book.levels.remove(&price);
-    }
-    // 6. 台账进终态 Canceled。
+    book.unlink(price, node);
+    // 3. 台账进终态 Canceled（remove 出来的条目重新插入为终态）。
     ob.orders
         .insert(client_order_id, OrderState::Terminal(OrderStatus::Canceled));
     true
 }
 
-/// 把订单（或其剩余量）挂进簿中，成为 resting 单。
+/// 把订单（或其剩余量）挂进簿中，成为 resting 单，返回节点下标。
 ///
 /// 调用时机：limit 单撮合后仍有剩余量（或完全没成交）时由 `submit` 调用。
-/// 步骤：
-/// 1. 按 side 选买簿/卖簿（`&mut` 借用，独占修改）；
-/// 2. `entry(price).or_insert_with(...)`：该价位已有队列就取出来，
-///    没有就现场建一个空价位——一次查找完成"有则取、无则建"；
-/// 3. `push_back`：新单排到同价位队尾，保证时间优先（FIFO）；
-/// 4. 同步累加 `live_qty` 缓存——凡改簿必同步它，不变量靠测试钉住。
-fn rest(ob: &mut OrderBook, side: Side, id: u64, price: Price, qty: Quantity) {
+/// 步骤：arena 分配节点 → 价位"有则取、无则建" → O(1) 接链尾（FIFO 时间优先）
+/// → 同步累加 live_qty。返回的下标将存入台账成为反向索引。
+fn rest(ob: &mut OrderBook, side: Side, id: u64, price: Price, qty: Quantity) -> NodeId {
     let book = match side {
         Side::Buy => &mut ob.bids,
         Side::Sell => &mut ob.asks,
     };
-    let level = book.levels.entry(price).or_insert_with(PriceLevel::new);
-    level.queue.push_back(RestingOrder { id, qty });
-    level.live_qty = Quantity::new(level.live_qty.get() + qty.get());
+    book.rest_order(price, id, qty)
 }
 
 /// 统一拒单：台账记 Rejected，返回（无成交, 拒单原因）。
@@ -204,7 +180,7 @@ fn match_against(
     let mut fills = Vec::new();
 
     // 可成交价位在不可变借用块内圈出（块结束后借用归还），
-    // 下面取 book 的可变借用才不会冲突（学习点 3 的同款思路）。
+    // 下面取 book 的可变借用才不会冲突（借用分段的同款思路）。
     let prices_to_visit: Vec<Price> = {
         let book = match side {
             Side::Buy => &ob.asks,
@@ -225,20 +201,24 @@ fn match_against(
         if qty.get() == 0 {
             break; // aggressor 已吃完，提前结束
         }
-        // 把价位数据"取出"为局部 owned 值：对 level 的修改不再与 book 的可变借用
-        // 纠缠（学习点 3 的 remove/insert 技巧），完全吃完的价位顺势不再插回。
-        let mut level = book.levels.remove(&price).expect("visited level exists");
-        // 在同一价位内按 FIFO 逐笔吃队首订单
+        // 在同一价位内按 FIFO 从链头逐笔吃单
         while qty.get() > 0 {
-            let Some(front) = level.queue.front_mut() else { break };
+            let Some(head) = book.levels.get(&price).and_then(|lv| lv.head) else {
+                break;
+            };
+            // 节点上的 qty 是剩余量唯一事实源
+            let head_qty = book.arena.get(head).qty;
             // 成交量 = 双方剩余量的较小者
-            let traded = Quantity::new(qty.get().min(front.qty.get()));
-            // 三处状态同步扣减：队首订单剩余、价位聚合量、aggressor 剩余
-            front.qty = Quantity::new(front.qty.get() - traded.get());
-            level.live_qty = Quantity::new(level.live_qty.get() - traded.get());
+            let traded = Quantity::new(qty.get().min(head_qty.get()));
+            let new_qty = Quantity::new(head_qty.get() - traded.get());
+            book.arena.get_mut(head).qty = new_qty;
+            // 同步扣减价位聚合缓存（不变量：live_qty = 链上节点 qty 之和）；
+            // 完全成交时随后 unlink 按节点 qty（已为 0）再扣，不重复。
+            if let Some(lv) = book.levels.get_mut(&price) {
+                lv.live_qty = Quantity::new(lv.live_qty.get() - traded.get());
+            }
             qty = Quantity::new(qty.get() - traded.get());
-            let resting_id = front.id;
-            let new_qty = front.qty;
+            let resting_id = book.arena.get(head).id;
             let filled = new_qty.get() == 0;
             // 成交回报：成交价取挂单方价位（price priority 的体现）
             fills.push(Fill {
@@ -248,20 +228,13 @@ fn match_against(
                 qty: traded,
             });
             if filled {
-                // maker 单完全成交：出队，台账直接进终态
-                level.queue.pop_front();
+                // maker 单完全成交：扣成 0 后 O(1) 摘除，台账直接进终态
+                book.unlink(price, head);
                 ob.orders
                     .insert(resting_id, OrderState::Terminal(OrderStatus::Filled));
-            } else if let Some(OrderState::Resting { remaining, .. }) =
-                ob.orders.get_mut(&resting_id)
-            {
-                // maker 单部分成交：台账剩余量同步更新
-                *remaining = new_qty;
             }
-        }
-        if !level.queue.is_empty() {
-            // 价位还有剩余挂单，插回簿中；否则该价位已从簿里消失
-            book.levels.insert(price, level);
+            // 部分成交无需动台账：剩余量的唯一事实源是节点上的 qty，
+            // Resting 台账只存定位信息（side/price/node），天然不腐化。
         }
     }
     (fills, qty)
