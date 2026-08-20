@@ -343,20 +343,27 @@ impl OrderBook {
                 .collect(),
         };
 
+        // ---- 执行阶段：按收集顺序逐价位吃单 ----
         for price in prices_to_visit {
             if qty.get() == 0 {
-                break;
+                break; // aggressor 已吃完，提前结束
             }
+            // 把价位数据"取出"为局部 owned 值：对 level 的修改不再与 book 的可变借用
+            // 纠缠（学习点 3 的 remove/insert 技巧），完全吃完的价位顺势不再插回。
             let mut level = book.levels.remove(&price).expect("visited level exists");
+            // 在同一价位内按 FIFO 逐笔吃队首订单
             while qty.get() > 0 {
                 let Some(front) = level.queue.front_mut() else { break };
+                // 成交量 = 双方剩余量的较小者
                 let traded = Quantity::new(qty.get().min(front.qty.get()));
+                // 三处状态同步扣减：队首订单剩余、价位聚合量、aggressor 剩余
                 front.qty = Quantity::new(front.qty.get() - traded.get());
                 level.live_qty = Quantity::new(level.live_qty.get() - traded.get());
                 qty = Quantity::new(qty.get() - traded.get());
                 let resting_id = front.id;
                 let new_qty = front.qty;
                 let filled = new_qty.get() == 0;
+                // 成交回报：成交价取挂单方价位（price priority 的体现）
                 fills.push(Fill {
                     aggressor_id,
                     resting_id,
@@ -364,16 +371,19 @@ impl OrderBook {
                     qty: traded,
                 });
                 if filled {
+                    // maker 单完全成交：出队，台账直接进终态
                     level.queue.pop_front();
                     self.orders
                         .insert(resting_id, OrderState::Terminal(OrderStatus::Filled));
                 } else if let Some(OrderState::Resting { remaining, .. }) =
                     self.orders.get_mut(&resting_id)
                 {
+                    // maker 单部分成交：台账剩余量同步更新
                     *remaining = new_qty;
                 }
             }
             if !level.queue.is_empty() {
+                // 价位还有剩余挂单，插回簿中；否则该价位已从簿里消失
                 book.levels.insert(price, level);
             }
         }
