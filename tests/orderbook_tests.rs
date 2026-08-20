@@ -117,6 +117,44 @@ fn market_order_against_empty_book_is_rejected() {
 }
 
 #[test]
+fn sell_limit_trades_from_highest_bid_first() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Buy, 99, 10, 1));
+    ob.submit(limit(2, Side::Buy, 100, 10, 2));
+    // 卖方限价 99：能吃 99、100 两档，必须先吃最高买价 100（price priority）
+    let (fills, rej) = ob.submit(limit(3, Side::Sell, 99, 15, 3));
+    assert!(rej.is_none());
+    assert_eq!(
+        fills,
+        vec![
+            Fill {
+                aggressor_id: 3,
+                resting_id: 2,
+                price: Price::new(100),
+                qty: Quantity::new(10)
+            },
+            Fill {
+                aggressor_id: 3,
+                resting_id: 1,
+                price: Price::new(99),
+                qty: Quantity::new(5)
+            },
+        ]
+    );
+}
+
+#[test]
+fn market_sell_walks_bid_levels_from_top() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Buy, 99, 10, 1));
+    ob.submit(limit(2, Side::Buy, 100, 10, 2));
+    let (fills, rej) = ob.submit(market(3, Side::Sell, 15));
+    assert!(rej.is_none());
+    assert_eq!(fills[0].price, Price::new(100), "must hit best bid first");
+    assert_eq!(fills[1].price, Price::new(99));
+}
+
+#[test]
 fn zero_qty_is_rejected() {
     let mut ob = OrderBook::new();
     let (_, rej) = ob.submit(limit(1, Side::Buy, 100, 0, 1));

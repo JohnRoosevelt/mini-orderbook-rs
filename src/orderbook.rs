@@ -248,11 +248,13 @@ impl OrderBook {
     }
 
     pub fn best_bid(&self) -> Option<Price> {
-        self.bids.levels.keys().next_back().copied()
+        // 买簿升序，最优买价 = 最大键
+        self.bids.levels.last_key_value().map(|(p, _)| *p)
     }
 
     pub fn best_ask(&self) -> Option<Price> {
-        self.asks.levels.keys().next().copied()
+        // 卖簿升序，最优卖价 = 最小键
+        self.asks.levels.first_key_value().map(|(p, _)| *p)
     }
 
     pub fn spread(&self) -> Option<Price> {
@@ -307,18 +309,39 @@ impl OrderBook {
             Side::Sell => &mut self.bids,
         };
 
-        let mut prices_to_visit = Vec::new();
-        for (&price, level) in book.levels.iter() {
-            if level.live_qty.get() == 0 {
-                continue;
-            }
-            match (side, limit) {
-                (Side::Buy, Some(l)) if price > l => break, // 卖单太贵，不吃
-                (Side::Sell, Some(l)) if price < l => break, // 买单太便宜，不吃
-                _ => {}
-            }
-            prices_to_visit.push(price);
-        }
+        // 用 range 把可成交价位直接圈出来，代替旧版"全量遍历 + 超限 break"：
+        // - 买方吃卖单：可成交 = 卖价 ≤ 限价，range(..=l) 升序即"从最便宜吃起"；
+        // - 卖方吃买单：可成交 = 买价 ≥ 限价，range(l..) 升序，rev() 后从最高价吃起；
+        // - 市价单：range(..) 全区间，按对面最优价顺序吃。
+        // collect 成 Vec 后借用结束，下面才能可变地改 book。
+        let prices_to_visit: Vec<Price> = match (side, limit) {
+            (Side::Buy, Some(l)) => book
+                .levels
+                .range(..=l)
+                .filter(|(_, lv)| lv.live_qty.get() > 0)
+                .map(|(&p, _)| p)
+                .collect(),
+            (Side::Sell, Some(l)) => book
+                .levels
+                .range(l..)
+                .filter(|(_, lv)| lv.live_qty.get() > 0)
+                .map(|(&p, _)| p)
+                .rev()
+                .collect(),
+            (Side::Buy, None) => book
+                .levels
+                .range(..)
+                .filter(|(_, lv)| lv.live_qty.get() > 0)
+                .map(|(&p, _)| p)
+                .collect(),
+            (Side::Sell, None) => book
+                .levels
+                .range(..)
+                .filter(|(_, lv)| lv.live_qty.get() > 0)
+                .map(|(&p, _)| p)
+                .rev()
+                .collect(),
+        };
 
         for price in prices_to_visit {
             if qty.get() == 0 {
