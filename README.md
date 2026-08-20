@@ -6,9 +6,25 @@
 ## 运行
 
 ```bash
-cargo test        # 跑全部单元测试
+cargo test        # 跑全部测试（集成测试在 tests/）
 cargo build       # 编译
 ```
+
+## 模块划分（每个文件一个职责）
+
+```
+src/
+  types.rs        共享类型词汇表：newtype 单位 / 方向·类型·状态枚举 / 对外消息
+  instrument.rs   合约元数据与定点边界换算（见附录 D）
+  orderbook/
+    mod.rs        簿的结构（BookSide/PriceLevel/台账）+ 只读查询（best/spread/depth/status）
+    matching.rs   写操作状态机：submit 预检、撮合、挂簿、撤单
+tests/            集成测试：只走公共 API，顺带保证接口自足
+```
+
+划分原则：类型词汇独立成模块避免循环依赖；orderbook 内"读"与"写"分离——
+写操作作为子模块保留对私有字段的访问权，对外仍是 `OrderBook` 一个入口类型
+（`submit`/`cancel` 在 `mod.rs` 用方法委托保持 API 形状）。
 
 ## 设计要点（面试能讲清楚这些才算过关）
 

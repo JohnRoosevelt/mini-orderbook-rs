@@ -13,6 +13,8 @@
 
 pub mod instrument;
 pub mod orderbook;
+pub mod types;
 
 pub use instrument::Instrument;
-pub use orderbook::{Fill, Order, OrderBook, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce, TimestampNs};
+pub use orderbook::OrderBook;
+pub use types::{Fill, Order, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce, TimestampNs};

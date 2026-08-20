@@ -12,7 +12,7 @@
 //! - 人类 64321.55 USDT <-> 引擎 6_432_155
 //! - 人类 0.00123 BTC  <-> 引擎 123
 
-use crate::orderbook::{Price, Quantity};
+use crate::types::{Price, Quantity};
 
 /// 合约/交易对定义：一份精度与 tick 元数据，边界换算全靠它。
 /// 对应真实系统（如 Nautilus Trader instrument 的
