@@ -11,9 +11,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Price(u64);
 
+/// 数量：最小可交易单位计数的整数，newtype 防止与 Price 混传。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Quantity(u64);
 
+/// 时间戳：整数纳秒（与 mktdata-pipeline 的 schema 同一约定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimestampNs(u64);
 
@@ -44,60 +46,93 @@ impl TimestampNs {
     }
 }
 
+/// 订单方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Buy,
     Sell,
 }
 
+/// 订单类型（练习版；IOC/FOK 等扩展见 README TODO）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderType {
+    /// 市价单：只吃单、不挂簿。
     Market,
+    /// 限价单：限价内吃单，剩余量挂簿（默认 GTC）。
     Limit,
 }
 
+/// 对外状态标签（与内部台账 OrderState 的映射见 `status()`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderStatus {
+    /// 在簿上挂着（由 Resting + remaining > 0 现场推导）。
     Accepted,
+    /// 市价单部分成交、剩余作废（练习版语义）。
     PartiallyFilled,
+    /// 完全成交。
     Filled,
+    /// 已撤单。
     Canceled,
+    /// 被拒绝（零量、空簿市价单等）。
     Rejected,
 }
 
+/// 客户提交的订单，`submit()` 的完整输入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
+    /// 客户订单号：外部主键，撤单/查询/成交回报都靠它。
     pub client_order_id: u64,
+    /// 买或卖。
     pub side: Side,
+    /// 市价或限价。
     pub order_type: OrderType,
-    /// 限价；市价单为 None
+    /// 限价；市价单为 None（用 Option 把"可能没有"建模进类型）。
     pub price: Option<Price>,
+    /// 委托量。
     pub qty: Quantity,
+    /// 到达时间戳。注意练习版"时间优先"实际由 submit 调用顺序决定，
+    /// ts 是信息字段；真实系统以网关打戳排序。
     pub ts: TimestampNs,
 }
 
+/// 一笔成交回报：谁和谁、以什么价、成了多少量。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fill {
+    /// 主动方（吃单方 / aggressor）订单号。
     pub aggressor_id: u64,
+    /// 被动方（挂单方 / maker）订单号。
     pub resting_id: u64,
+    /// 成交价：取挂单方价位（price priority 的体现）。
     pub price: Price,
+    /// 成交量。
     pub qty: Quantity,
 }
 
+/// 拒单回报：前置检查未通过，订单未进簿。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reject {
+    /// 被拒订单的客户订单号。
     pub order_id: u64,
+    /// 拒单原因（真实系统用枚举错误码，练习版用字符串）。
     pub reason: String,
 }
 
+/// 簿中一笔挂单的内部表示：side/price 不存这里——
+/// 它们分别由所在 BookSide 和价位 key 表达，避免冗余和不一致。
 struct RestingOrder {
+    /// 客户订单号，与 `orders` 台账关联。
     id: u64,
+    /// 剩余未成交量，撮合时扣减，减到 0 出队。
     qty: Quantity,
 }
 
 /// 一个价位：同价订单按到达顺序排队（price-time priority 的"时间优先"）。
 struct PriceLevel {
+    /// 同价订单队列，队首→队尾 = 到达先后，撮合从队首吃起（FIFO）。
     queue: VecDeque<RestingOrder>,
+    /// 该价位剩余量聚合缓存 = queue 内各订单 qty 之和。
+    /// 目的：depth/best 等查询不必每次扫队列求和；
+    /// 代价：凡改簿（submit/撮合/cancel）必须同步它，不变量靠测试钉住。
     live_qty: Quantity,
 }
 
@@ -110,7 +145,11 @@ impl PriceLevel {
     }
 }
 
+/// 单侧（买簿或卖簿）的全部价位。
 struct BookSide {
+    /// key = 价格（BTreeMap 升序即"价格优先"），value = 该价位队列。
+    /// 选 BTreeMap 是为了有序：极值（best bid/ask）、有序迭代（depth）、
+    /// 范围查询（撮合）都是 O(log n) 级；代价是点查常数大于 HashMap。
     levels: BTreeMap<Price, PriceLevel>,
 }
 
@@ -122,14 +161,23 @@ impl BookSide {
     }
 }
 
+/// 订单内部生命周期台账（状态机），与对外标签 OrderStatus 是两层：
+/// - Resting：在簿上等待撮合，携带"在哪侧 + 剩余量"——撤单与撮合各自需要的数据；
+/// - Terminal：Filled/Canceled/Rejected，进入后没有出口。
+/// 用枚举让"已成交却还有剩余量"这类非法组合无法被表示。
 enum OrderState {
     Resting { side: Side, remaining: Quantity },
     Terminal(OrderStatus),
 }
 
+/// 整个订单簿 = 两侧簿 + 一张全局订单台账。
 pub struct OrderBook {
+    /// 买簿（bids）：最优 = 最高价（升序的最大键）。
     bids: BookSide,
+    /// 卖簿（asks）：最优 = 最低价（升序的最小键）。
     asks: BookSide,
+    /// 订单号 → 状态台账：撤单/查询 O(1)。
+    /// 注意数据双份存放（这里 + 价位队列），同步靠代码纪律、不变量靠测试钉住。
     orders: HashMap<u64, OrderState>,
 }
 
@@ -148,8 +196,11 @@ impl OrderBook {
         }
     }
 
-    /// 提交订单，返回（成交列表, 拒单原因）。
+    /// 提交订单，订单生命周期的入口：预检 -> 撮合 -> 挂簿。
+    /// 返回（成交列表, 拒单原因）互斥：被拒则不产生任何成交。
     pub fn submit(&mut self, order: Order) -> (Vec<Fill>, Option<Reject>) {
+        // 预检 1：零量直接拒单。真实系统这里是一整排检查
+        // （tick 对齐、限额、会话状态等），台账同步记 Rejected。
         if order.qty.get() == 0 {
             let r = Reject {
                 order_id: order.client_order_id,
@@ -161,8 +212,9 @@ impl OrderBook {
         }
 
         match order.order_type {
-            // 市价单：只吃挂单；对面为空则拒单（练习版不做回退保护）。
+            // 市价单路径：只吃单、绝不挂簿。
             OrderType::Market => {
+                // 预检 2：对面空簿拒单——没有可吃量的市价单不能进场。
                 let opposite_has_qty = match order.side {
                     Side::Buy => self.asks.levels.values().any(|l| l.live_qty.get() > 0),
                     Side::Sell => self.bids.levels.values().any(|l| l.live_qty.get() > 0),
@@ -176,28 +228,35 @@ impl OrderBook {
                         .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Rejected));
                     return (vec![], Some(r));
                 }
+                // limit=None 撮合：不限价，按对面最优价顺序吃。
                 let (fills, remaining) =
                     self.match_against(order.side, order.client_order_id, None, order.qty);
+                // 市价单剩余量作废、绝不挂簿（不做 partial-market 挂单）。
                 let status = if remaining.get() == 0 {
                     OrderStatus::Filled
                 } else {
-                    // 真实系统里市价单剩余量会被撤掉（不做 partial-market 挂单）
                     OrderStatus::PartiallyFilled
                 };
                 self.orders
                     .insert(order.client_order_id, OrderState::Terminal(status));
                 (fills, None)
             }
+            // 限价单路径：限价内吃单，剩余量挂簿（默认 GTC）。
             OrderType::Limit => {
+                // 限价单必须带价。练习版用 Option + expect；
+                // 更严格的建模是把市价/限价拆成两种结构体，让错配无法表示。
                 let limit = order.price.expect("limit order must carry a price");
+                // 撮合：只吃限价内可成交的价位。
                 let (fills, remaining) =
                     self.match_against(order.side, order.client_order_id, Some(limit), order.qty);
                 if remaining.get() == 0 {
+                    // 完全成交：台账直接进终态，不挂簿。
                     self.orders
                         .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Filled));
                     (fills, None)
                 } else {
-                    // 未成交或部分成交的剩余量挂簿
+                    // 未成交/部分成交：剩余量挂簿，并在台账登记 Resting
+                    // （簿与台账是双份存放，这里必须同步一致）。
                     self.rest(order.side, order.client_order_id, limit, remaining);
                     self.orders.insert(
                         order.client_order_id,
@@ -212,17 +271,22 @@ impl OrderBook {
         }
     }
 
-    /// 撤单。仅对仍挂在簿上的订单有效。
+    /// 撤单。仅对仍挂在簿上的订单有效，返回是否成功。
+    /// 流程：查台账定侧 -> 定位价位 -> 出队 -> 同步聚合量 -> 清理空价位 -> 台账终态。
     pub fn cancel(&mut self, client_order_id: u64) -> bool {
+        // 1. 查台账：只有 Resting 可撤；终态（已成交/已拒/已撤/未知）一律 false——
+        //    即状态机"终态无出口"，重复撤单因此天然失败。
         let side = match self.orders.get(&client_order_id) {
             Some(OrderState::Resting { side, .. }) => *side,
             _ => return false,
         };
+        // 2. 用台账里记的 side 选要操作的簿侧。
         let book = match side {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
         };
-        // 练习版线性扫描价位；真实系统会维护 order -> level 的反向索引
+        // 3. 定位含该订单的价位。练习版线性扫价位 O(价位数)；
+        //    真实系统维护 order id -> 价位 的反向索引，cancel 做到 O(log n)。
         let price_opt = book
             .levels
             .iter()
@@ -231,6 +295,8 @@ impl OrderBook {
         let Some(price) = price_opt else {
             return false;
         };
+        // 4. 从队列移除该单并同步扣 live_qty；块表达式返回"价位是否变空"，
+        //    交给下一步决定是否清理价位。
         let empty = {
             let level = book.levels.get_mut(&price).expect("just located");
             if let Some(pos) = level.queue.iter().position(|o| o.id == client_order_id) {
@@ -239,9 +305,11 @@ impl OrderBook {
             }
             level.queue.is_empty()
         };
+        // 5. 空价位从簿里删除，维护"簿中无空价位"不变量（与 match_against 一致）。
         if empty {
             book.levels.remove(&price);
         }
+        // 6. 台账进终态 Canceled。
         self.orders
             .insert(client_order_id, OrderState::Terminal(OrderStatus::Canceled));
         true
