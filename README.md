@@ -40,6 +40,7 @@ cargo build       # 编译
 ## 扩展 TODO（我自己的迭代任务）
 
 - [x] Price/Quantity/TimestampNs 从别名升级为 newtype（类型级防单位混传）
+- [x] Instrument 元数据 + 定点边界换算（price/qty 人类浮点 ↔ 引擎整数、tick 对齐）
 - [ ] 加 IOC / FOK / post-only 订单类型（Nautilus Trader 的 Features 列表可当需求清单）
 - [ ] 用 criterion 做基准：单次 submit 延迟、10 万单吞吐
 - [ ] cancel 改为 O(1)：维护 order id → 价位 的反向索引
@@ -129,6 +130,29 @@ u64.saturating_sub(u64) → u64 → Price::new(...) 包回
 选择：练习版选 saturating 是图省事且无害；真实系统更常见用 `checked_sub`
 把"ask 必须 ≥ bid"当不变量——那种情况下 0 也不是合法行情，返回 None 说明簿出问题了，应报警。
 面试能说出这个区别是加分点。
+
+## 附录 D：定点精度与边界换算（Instrument）
+
+真实交易系统不用浮点存价格/数量，而是把小数约定成整数（定点）：
+每个交易对声明精度元数据，进引擎时乘、出引擎时除，撮合/排序/比较全程整数。
+浮点连 0.1 都存不精确（0.1+0.2≠0.3），"价格相等"的判断会不稳定——撮合引擎靠比较干活，
+偶发错判是致命的；decimal 库正确但慢。整数最快最稳，代价只是边界换算这个约定。
+
+实现：`src/instrument.rs`。`Instrument` 携带 `tick_size`（价格最小变动）与 `qty_step`
+（数量最小单位），提供四个边界换算函数（`price_from_human` 等）；
+`Price::align_to_tick` 做 tick 对齐（向零截断），未对齐的限价单在真实交易所会被拒单。
+换算里浮点转整数用 saturating cast：负数落到 0，不回绕。
+
+对照示例（与 Binance BTCUSDT 同约定，tick=0.01、step=0.00001）：
+
+| 人类表示 | 引擎整数 | 方向 |
+|---|---|---|
+| 64321.55 USDT | 6_432_155 | price_from_human |
+| 6_432_155 | 64321.55 | price_to_human |
+| 0.00123 BTC | 123 | qty_from_human |
+
+对照 Nautilus Trader：instrument 的 `price_precision` / `size_precision` 是同族概念，
+边界换算由 adapter 完成，引擎内部全程整数——本模块就是这个机制的最小复刻。
 
 ## 状态
 

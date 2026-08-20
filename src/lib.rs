@@ -11,6 +11,8 @@
 //! 3. 用 criterion 做基准；
 //! 4. 第 2 个月把它升级成事件驱动撮合引擎（matching-engine-rs）。
 
+pub mod instrument;
 pub mod orderbook;
 
+pub use instrument::Instrument;
 pub use orderbook::{Fill, Order, OrderBook, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimestampNs};

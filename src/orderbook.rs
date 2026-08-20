@@ -26,6 +26,12 @@ impl Price {
     pub const fn get(self) -> u64 {
         self.0
     }
+    /// tick 对齐：向零截断到最近的 tick 网格价。
+    /// 交易所对未对齐 tick 的限价单会拒单，入场前用它做 post 前处理。
+    pub fn align_to_tick(self, tick: Self) -> Self {
+        debug_assert!(tick.get() > 0, "tick must be positive");
+        Price::new(self.get() / tick.get() * tick.get())
+    }
 }
 
 impl Quantity {
