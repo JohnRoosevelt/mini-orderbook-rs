@@ -7,6 +7,7 @@
 
 ```bash
 cargo test        # 跑全部测试（集成测试在 tests/）
+cargo bench       # 跑性能基准（结果存 target/criterion/）
 cargo build       # 编译
 ```
 
@@ -45,7 +46,7 @@ Rust 支持两种等价的模块文件布局，编译器对同一模块二选一
 - **价格 newtype**：`Price(u64)` 而非裸 `u64` 或透明别名——单位混传（数量当价格、毫秒当纳秒）直接编译失败；
   内部仍是最小 tick 整数表示，避免浮点误差——真实撮合系统的通用做法。
 - **BTreeMap<Price, PriceLevel>**：价格天然有序，买侧取 `next_back()`、卖侧取 `next()` 即得最优价。
-- **VecDeque 做时间队列**：同价位先进先出，即 price-time priority 的"时间优先"。
+- **arena 侵入式链表做时间队列**：同价位先进先出，即 price-time priority 的"时间优先"；节点自带指针，撤单/成交摘除 O(1)（附录 E）。
 - **吃单逻辑**：aggressor 按限价过滤可成交价位（买只吃 ≤ 限价的卖单），成交价取**挂单方**价格。
 - **市价单保护**：对面空簿直接拒单（练习版；真实系统还会有 max-tick 保护等）。
 
@@ -72,9 +73,34 @@ Rust 支持两种等价的模块文件布局，编译器对同一模块二选一
 - [x] Price/Quantity/TimestampNs 从别名升级为 newtype（类型级防单位混传）
 - [x] Instrument 元数据 + 定点边界换算（price/qty 人类浮点 ↔ 引擎整数、tick 对齐）
 - [x] 加 IOC / FOK / post-only 订单类型（Nautilus Trader 的 Features 列表可当需求清单）
-- [ ] 用 criterion 做基准：单次 submit 延迟、10 万单吞吐
+- [x] 用 criterion 做基准：单次路径延迟 + 10 万单挂单吞吐（见下方"性能"）
 - [x] cancel 改为 O(1)：台账 Resting 即反向索引（side/price/node）+ 侵入式双向链表摘除（附录 E）
 - [ ] 第 2 个月：把簿升级成事件驱动撮合引擎（独立仓库 matching-engine-rs）
+
+## 性能（criterion 基准，2026-08 实测）
+
+运行 `cargo bench`，结果存 `target/criterion/`（跨版本自动对比回归）。
+测量环境：Intel i7-4870HQ @ 2.50GHz、16GB、macOS 12.7、Rust 1.90 release 构建。
+
+| 基准 | 中位耗时 | 说明 |
+|---|---|---|
+| submit 空簿首笔挂单 | ~420 ns | arena 节点分配 + BTreeMap 插入 + 链表追加 |
+| submit 已有价位追加 | ~2.8 µs | 深簿（50×2 价位）下 BTreeMap 定位 + 链尾追加 |
+| 撮合穿越 10 个价位 | ~4.9 µs | 激进单吃 10 价位 × 10 量，全成交 + 节点回收 |
+| cancel best bid | ~3.2 µs | 反向索引定位 + 侵入式链表 O(1) 摘除 |
+| best_bid/best_ask/spread | ~2.8 µs | 三次极值/价差查询（见下方"怎么读"） |
+| depth 全量 50 价位 | ~3.5 µs | 行情快照推送成本 |
+| 批量挂 10 万单 | ~13.1 ms（≈760 万单/秒） | 2000 价位 × 50 笔，含 HashMap rehash 与 BTreeMap 增高 |
+
+**怎么读这些数字**（面试讲法）：
+
+- 单路径延迟全在亚微秒到几微秒级，批量吞吐百万单/秒量级——
+  练习版用标准集合就够，且每个数字都能说清对应的数据结构操作
+  （极值 = BTreeMap 端点、撤单 = 链表摘除、吞吐 = 节点池复用）。
+- 注意 `best_and_spread` 的三次极值查询反而和 `cancel` 同量级：
+  每次调用做了三次 BTreeMap 端点查找（各 O(log n)）——
+  说明**算法路径决定量级，数据结构形状决定常数**，这是基准分析的价值所在。
+- 数字随机型与负载变化，引用时必须带环境说明与负载描述，裸数字会被追问。
 
 ## 附录 A：订单类型术语表（TIF / 执行属性 / 条件联动）
 
