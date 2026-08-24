@@ -15,6 +15,8 @@ const LEVELS: u64 = 50;
 const QTY_PER_LEVEL: u64 = 10;
 /// 撮合基准：一笔激进单穿越的卖侧价位数。
 const CROSS_LEVELS: u64 = 10;
+/// 吞吐基准的批量挂单数（预分配对照的两个基准共用）。
+const THROUGHPUT_N: u64 = 100_000;
 
 fn limit(id: u64, side: Side, price: u64, qty: u64) -> Order {
     Order {
@@ -123,22 +125,32 @@ fn bench_reads(c: &mut Criterion) {
     });
 }
 
+/// 吞吐基准的公共负载：10 万笔买单、2000 价位 × 50 笔（纯挂单路径）。
+fn submit_100k(ob: &mut OrderBook) {
+    for i in 0..THROUGHPUT_N {
+        ob.submit(limit(i + 1, Side::Buy, 50_000 + (i % 2000), 1));
+    }
+}
+
 fn bench_throughput(c: &mut Criterion) {
-    // 批量挂 10 万笔买单（无卖侧、纯挂单路径）：
-    // 2000 个价位、每价位 50 笔，HashMap 扩到 10 万条、BTreeMap 加深，
-    // 覆盖 rehash 与树增高的真实场景。Throughput::Elements 让 criterion
-    // 直接汇报 orders/s。
-    const N: u64 = 100_000;
+    // 两个对照共用同一负载，唯一差异是构造时是否预分配：
+    // - new()：HashMap rehash（装载因子 7/8 触发）+ Vec 翻倍扩容全部落在热路径里；
+    // - with_capacity：启动期付清，热路径零扩容。
+    // Throughput::Elements 让 criterion 直接汇报 orders/s。
     let mut group = c.benchmark_group("throughput");
-    group.throughput(Throughput::Elements(N));
+    group.throughput(Throughput::Elements(THROUGHPUT_N));
     group.bench_function("submit_resting_100k", |b| {
         b.iter_batched(
             OrderBook::new,
-            |mut ob| {
-                for i in 0..N {
-                    ob.submit(limit(i + 1, Side::Buy, 50_000 + (i % 2000), 1));
-                }
-            },
+            |mut ob| submit_100k(&mut ob),
+            BatchSize::LargeInput,
+        )
+    });
+    // 预留：单侧峰值 10 万节点、台账 10 万条——按负载峰值给足。
+    group.bench_function("submit_resting_100k_preallocated", |b| {
+        b.iter_batched(
+            || OrderBook::with_capacity(THROUGHPUT_N as usize, THROUGHPUT_N as usize),
+            |mut ob| submit_100k(&mut ob),
             BatchSize::LargeInput,
         )
     });

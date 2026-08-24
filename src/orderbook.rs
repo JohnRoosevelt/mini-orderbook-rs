@@ -36,9 +36,12 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
-    fn new() -> Self {
+    /// capacity 按预期峰值挂单数给足，交易时段内不再扩容——
+    /// 把"运行时不确定的扩容成本"提前到启动期一次性付清（扩容优化要点）。
+    /// 传 0 即按需增长（冷启动会经历若干次翻倍扩容）。
+    fn with_capacity(capacity: usize) -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(capacity),
             free: Vec::new(),
         }
     }
@@ -115,10 +118,11 @@ pub(crate) struct BookSide {
 }
 
 impl BookSide {
-    fn new() -> Self {
+    /// capacity = 本侧预期峰值挂单数（节点池预留；BTreeMap 增量生长无需预留）。
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             levels: BTreeMap::new(),
-            arena: Arena::new(),
+            arena: Arena::with_capacity(capacity),
         }
     }
 
@@ -195,10 +199,21 @@ impl Default for OrderBook {
 
 impl OrderBook {
     pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    /// 预分配构造：把扩容成本提前到启动期，交易时段内零扩容。
+    ///
+    /// - `max_resting_per_side`：单侧预期峰值挂单数 → 两侧节点池预留；
+    /// - `max_orders`：预期同时在簿订单数上限 → 台账 HashMap 预留，避免
+    ///   装载因子到 7/8 时触发全量 rehash（O(n) 一次性卡顿）。
+    ///
+    /// 参数按部署环境的峰值估计给足即可；估得偏大只多占一次性的启动内存。
+    pub fn with_capacity(max_resting_per_side: usize, max_orders: usize) -> Self {
         Self {
-            bids: BookSide::new(),
-            asks: BookSide::new(),
-            orders: HashMap::new(),
+            bids: BookSide::with_capacity(max_resting_per_side),
+            asks: BookSide::with_capacity(max_resting_per_side),
+            orders: HashMap::with_capacity(max_orders),
         }
     }
 
