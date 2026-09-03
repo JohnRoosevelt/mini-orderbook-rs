@@ -41,8 +41,9 @@ async fn risk_adapter_forwards_only_accepted_commands() {
         .await
         .unwrap();
     client.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    for (sequence, price) in [(1, 100), (2, 101)] {
+    for (sequence, price) in [(1, 100), (2, 101), (3, 100)] {
         client
             .publish(
                 subjects.orders.clone(),
@@ -76,10 +77,20 @@ async fn risk_adapter_forwards_only_accepted_commands() {
             .payload,
     )
     .unwrap();
+    let third: RiskEvent = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(2), decisions.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
     assert_eq!(first.sequence, 1);
     assert!(first.accepted);
     assert_eq!(second.sequence, 2);
     assert!(!second.accepted);
+    assert_eq!(third.sequence, 3);
+    assert!(third.accepted);
 
     let forwarded: CommandEnvelope = serde_json::from_slice(
         &tokio::time::timeout(Duration::from_secs(2), commands.next())
@@ -90,6 +101,15 @@ async fn risk_adapter_forwards_only_accepted_commands() {
     )
     .unwrap();
     assert_eq!(forwarded.sequence, 1);
+    let forwarded_after_rejection: CommandEnvelope = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(2), commands.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(forwarded_after_rejection.sequence, 2);
     assert!(
         tokio::time::timeout(Duration::from_millis(200), commands.next())
             .await

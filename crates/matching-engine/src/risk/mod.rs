@@ -5,5 +5,6 @@ mod nats;
 
 pub use engine::{Quote, RiskConfig, RiskDecision, RiskEngine, RiskReject};
 pub use nats::{
-    RiskAdapter, RiskAdapterMetrics, RiskAdapterMetricsSnapshot, RiskEvent, RiskSubjects,
+    RiskAdapter, RiskAdapterMetrics, RiskAdapterMetricsSnapshot, RiskEvent, RiskExecutionSequence,
+    RiskSubjects,
 };

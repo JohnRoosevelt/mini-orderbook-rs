@@ -1,6 +1,8 @@
 use std::{env, time::Duration};
 
-use matching_engine::{RiskAdapter, RiskAdapterMetrics, RiskConfig, RiskEngine, RiskSubjects};
+use matching_engine::{
+    RiskAdapter, RiskAdapterMetrics, RiskConfig, RiskEngine, RiskExecutionSequence, RiskSubjects,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -14,16 +16,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let reconnect_delay = Duration::from_millis(parse_env("RISK_RECONNECT_DELAY_MS", 1_000_u64)?);
     let subjects = RiskSubjects::for_instrument(&instrument);
     let metrics = RiskAdapterMetrics::default();
+    let execution_sequence = RiskExecutionSequence::default();
 
     loop {
         match async_nats::connect(nats_url.clone()).await {
             Ok(client) => {
                 eprintln!("risk service connected to {nats_url}");
-                if let Err(error) = RiskAdapter::run_with_metrics(
+                if let Err(error) = RiskAdapter::run_with_metrics_and_sequence(
                     client,
                     RiskEngine::new(config),
                     subjects.clone(),
                     metrics.clone(),
+                    execution_sequence.clone(),
                 )
                 .await
                 {

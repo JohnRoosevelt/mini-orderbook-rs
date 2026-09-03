@@ -55,6 +55,18 @@ pub struct RiskAdapterMetrics {
     inner: Arc<RiskAdapterMetricsInner>,
 }
 
+/// Allocates the contiguous sequence consumed by the matching engine.
+#[derive(Clone, Default)]
+pub struct RiskExecutionSequence {
+    next: Arc<AtomicU64>,
+}
+
+impl RiskExecutionSequence {
+    pub fn next(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
 #[derive(Default)]
 struct RiskAdapterMetricsInner {
     quotes_received: AtomicU64,
@@ -95,9 +107,26 @@ impl RiskAdapter {
 
     pub async fn run_with_metrics(
         client: async_nats::Client,
+        engine: RiskEngine,
+        subjects: RiskSubjects,
+        metrics: RiskAdapterMetrics,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Self::run_with_metrics_and_sequence(
+            client,
+            engine,
+            subjects,
+            metrics,
+            RiskExecutionSequence::default(),
+        )
+        .await
+    }
+
+    pub async fn run_with_metrics_and_sequence(
+        client: async_nats::Client,
         mut engine: RiskEngine,
         subjects: RiskSubjects,
         metrics: RiskAdapterMetrics,
+        execution_sequence: RiskExecutionSequence,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut quotes = client.subscribe(subjects.quotes.clone()).await?;
         let mut orders = client.subscribe(subjects.orders.clone()).await?;
@@ -145,7 +174,9 @@ impl RiskAdapter {
                                 }
                                 publish(&client, &subjects.events, &event).await?;
                                 if matches!(decision, RiskDecision::Accepted(_)) {
-                                    publish(&client, &subjects.commands, &envelope).await?;
+                                    let mut execution_envelope = envelope;
+                                    execution_envelope.sequence = execution_sequence.next();
+                                    publish(&client, &subjects.commands, &execution_envelope).await?;
                                 }
                             }
                             Err(_) => {
