@@ -1,6 +1,6 @@
-use std::env;
+use std::{env, time::Duration};
 
-use matching_engine::{RiskAdapter, RiskConfig, RiskEngine, RiskSubjects};
+use matching_engine::{RiskAdapter, RiskAdapterMetrics, RiskConfig, RiskEngine, RiskSubjects};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -11,13 +11,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         max_quote_age_ns: parse_env("RISK_MAX_QUOTE_AGE_NS", 1_000_000_000_u64)?,
         max_notional_ticks: parse_env("RISK_MAX_NOTIONAL_TICKS", 1_000_000_u64)?,
     };
-    let client = async_nats::connect(nats_url).await?;
-    RiskAdapter::run(
-        client,
-        RiskEngine::new(config),
-        RiskSubjects::for_instrument(&instrument),
-    )
-    .await
+    let reconnect_delay = Duration::from_millis(parse_env("RISK_RECONNECT_DELAY_MS", 1_000_u64)?);
+    let subjects = RiskSubjects::for_instrument(&instrument);
+    let metrics = RiskAdapterMetrics::default();
+
+    loop {
+        match async_nats::connect(nats_url.clone()).await {
+            Ok(client) => {
+                eprintln!("risk service connected to {nats_url}");
+                if let Err(error) = RiskAdapter::run_with_metrics(
+                    client,
+                    RiskEngine::new(config),
+                    subjects.clone(),
+                    metrics.clone(),
+                )
+                .await
+                {
+                    eprintln!("risk service disconnected: {error}");
+                }
+            }
+            Err(error) => eprintln!("risk service connect failed: {error}"),
+        }
+        tokio::time::sleep(reconnect_delay).await;
+    }
 }
 
 fn env_or(name: &str, default: &str) -> String {

@@ -15,6 +15,7 @@ pub use nats::{
 };
 pub use protocol::{Command, Event, SequencedCommand, SequencedEvent};
 pub use risk::{
-    Quote, RiskAdapter, RiskConfig, RiskDecision, RiskEngine, RiskEvent, RiskReject, RiskSubjects,
+    Quote, RiskAdapter, RiskAdapterMetrics, RiskAdapterMetricsSnapshot, RiskConfig, RiskDecision,
+    RiskEngine, RiskEvent, RiskReject, RiskSubjects,
 };
 pub use runtime::{EngineHandle, EngineRunner, RunnerConfigError, RunnerMetrics, SubmitError};
