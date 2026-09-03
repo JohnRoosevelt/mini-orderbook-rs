@@ -1,0 +1,60 @@
+use std::{path::PathBuf, process::Command, time::Duration};
+
+use futures_util::StreamExt;
+use matching_engine::{
+    CommandEnvelope, EventEnvelope, NatsSubjects, WireCommand, WireEvent, WireOrder,
+};
+
+#[tokio::test]
+async fn matching_service_reconnects_and_publishes_events() {
+    let service_binary = env!("CARGO_BIN_EXE_matching-service");
+    let mut service = Command::new(service_binary)
+        .env("NATS_URL", "nats://127.0.0.1:4228")
+        .env("ENGINE_RECONNECT_DELAY_MS", "25")
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let nats_binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(".tools/nats/nats-server-v2.14.5-darwin-amd64/nats-server");
+    let mut nats = Command::new(nats_binary)
+        .args(["-p", "4228"])
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let client = async_nats::connect("nats://127.0.0.1:4228").await.unwrap();
+    let subjects = NatsSubjects::for_instrument("BTCUSDT");
+    let mut events = client.subscribe(subjects.events.clone()).await.unwrap();
+    client
+        .publish(
+            subjects.commands.clone(),
+            serde_json::to_vec(&CommandEnvelope {
+                sequence: 1,
+                command: WireCommand::Submit {
+                    order: WireOrder::limit_buy(1, 100, 10),
+                },
+            })
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+
+    let event: EventEnvelope = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(event.sequence, 1);
+    assert!(matches!(event.event, WireEvent::Accepted { order_id: 1 }));
+
+    service.kill().unwrap();
+    service.wait().unwrap();
+    nats.kill().unwrap();
+    nats.wait().unwrap();
+}
