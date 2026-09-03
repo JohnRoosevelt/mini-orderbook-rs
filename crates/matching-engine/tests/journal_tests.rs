@@ -58,6 +58,14 @@ fn engine_replay_restores_next_sequence_from_journal() {
     fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn command_journal_rejects_corrupted_record() {
+    let path = temporary_path("corrupted.jsonl");
+    fs::write(&path, b"not-json\n").unwrap();
+    assert!(CommandJournal::load(&path).is_err());
+    fs::remove_file(path).unwrap();
+}
+
 fn temporary_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "matching-engine-journal-{}-{name}",
