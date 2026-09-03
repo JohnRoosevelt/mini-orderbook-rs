@@ -10,7 +10,9 @@ use futures_util::StreamExt;
 use mini_orderbook::{Fill, Order, OrderType, Price, Quantity, Side, TimeInForce, TimestampNs};
 use serde::{Deserialize, Serialize};
 
-use crate::{Command, EngineHandle, Event, SequencedCommand, SequencedEvent, SubmitError};
+use crate::{
+    Command, CommandJournal, EngineHandle, Event, SequencedCommand, SequencedEvent, SubmitError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NatsSubjects {
@@ -249,6 +251,26 @@ impl NatsAdapter {
         subjects: NatsSubjects,
         metrics: NatsAdapterMetrics,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Self::run_inner(client, handle, subjects, metrics, None).await
+    }
+
+    pub async fn run_with_journal(
+        client: async_nats::Client,
+        handle: EngineHandle,
+        subjects: NatsSubjects,
+        metrics: NatsAdapterMetrics,
+        journal: CommandJournal,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Self::run_inner(client, handle, subjects, metrics, Some(journal)).await
+    }
+
+    async fn run_inner(
+        client: async_nats::Client,
+        handle: EngineHandle,
+        subjects: NatsSubjects,
+        metrics: NatsAdapterMetrics,
+        mut journal: Option<CommandJournal>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut sub = client.subscribe(subjects.commands.clone()).await?;
         while let Some(message) = sub.next().await {
             metrics.inner.received.fetch_add(1, Ordering::Relaxed);
@@ -270,6 +292,9 @@ impl NatsAdapter {
                 Ok(command) => match handle.try_submit(command) {
                     Ok(reply) => match reply.await {
                         Ok(Ok(events)) => {
+                            if let Some(journal) = journal.as_mut() {
+                                journal.append_encoded(&message.payload)?;
+                            }
                             for event in events {
                                 publish_event(
                                     &client,

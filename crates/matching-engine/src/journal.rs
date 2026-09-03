@@ -8,6 +8,7 @@ use std::{
 
 use crate::CommandEnvelope;
 
+#[derive(Clone)]
 pub struct CommandJournal {
     path: PathBuf,
 }
@@ -22,6 +23,15 @@ impl CommandJournal {
     pub fn append(&mut self, command: &CommandEnvelope) -> Result<(), JournalError> {
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
         serde_json::to_writer(&mut file, command)?;
+        file.write_all(b"\n")?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    pub fn append_encoded(&mut self, encoded: &[u8]) -> Result<(), JournalError> {
+        serde_json::from_slice::<CommandEnvelope>(encoded)?;
+        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        file.write_all(encoded)?;
         file.write_all(b"\n")?;
         file.sync_data()?;
         Ok(())

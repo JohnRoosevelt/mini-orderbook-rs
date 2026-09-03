@@ -33,15 +33,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map_err(|error| format!("invalid engine runner configuration: {error:?}"))?;
     let subjects = NatsSubjects::for_instrument(&instrument);
     let metrics = NatsAdapterMetrics::default();
+    let journal = env::var("ENGINE_JOURNAL_PATH")
+        .ok()
+        .map(CommandJournal::open)
+        .transpose()?;
 
     loop {
         match async_nats::connect(nats_url.clone()).await {
             Ok(client) => {
                 eprintln!("matching service connected to {nats_url}");
-                if let Err(error) =
-                    NatsAdapter::run(client, handle.clone(), subjects.clone(), metrics.clone())
+                let result = match journal.clone() {
+                    Some(journal) => {
+                        NatsAdapter::run_with_journal(
+                            client,
+                            handle.clone(),
+                            subjects.clone(),
+                            metrics.clone(),
+                            journal,
+                        )
                         .await
-                {
+                    }
+                    None => {
+                        NatsAdapter::run(client, handle.clone(), subjects.clone(), metrics.clone())
+                            .await
+                    }
+                };
+                if let Err(error) = result {
                     eprintln!("matching service disconnected: {error}");
                 }
             }
