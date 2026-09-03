@@ -1,6 +1,9 @@
 use std::{env, time::Duration};
 
-use matching_engine::{Engine, EngineRunner, NatsAdapter, NatsAdapterMetrics, NatsSubjects};
+use matching_engine::{
+    CommandJournal, Engine, EngineRunner, NatsAdapter, NatsAdapterMetrics, NatsSubjects,
+    SequencedCommand,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -8,7 +11,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nats_url = env_or("NATS_URL", "nats://127.0.0.1:4222");
     let capacity = parse_env("ENGINE_QUEUE_CAPACITY", 1_024_usize)?;
     let reconnect_delay = Duration::from_millis(parse_env("ENGINE_RECONNECT_DELAY_MS", 1_000_u64)?);
-    let (handle, _worker) = EngineRunner::spawn(Engine::new(&instrument), capacity)
+    let engine = match env::var("ENGINE_JOURNAL_PATH") {
+        Ok(path) => {
+            let commands = CommandJournal::load(&path)?
+                .into_iter()
+                .map(SequencedCommand::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(std::io::Error::other)?;
+            eprintln!(
+                "matching service recovered {} commands from {path}",
+                commands.len()
+            );
+            Engine::replay(&instrument, commands).map_err(|error| {
+                std::io::Error::other(format!("journal replay failed: {error:?}"))
+            })?
+        }
+        Err(env::VarError::NotPresent) => Engine::new(&instrument),
+        Err(error) => return Err(error.into()),
+    };
+    let (handle, _worker) = EngineRunner::spawn(engine, capacity)
         .map_err(|error| format!("invalid engine runner configuration: {error:?}"))?;
     let subjects = NatsSubjects::for_instrument(&instrument);
     let metrics = NatsAdapterMetrics::default();
