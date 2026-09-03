@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Minimal limit order book with price-time priority matching — interview practice project"
 
+[workspace]
+members = ["crates/matching-engine"]
+resolver = "2"
+
 [dependencies]
 
 [dev-dependencies]

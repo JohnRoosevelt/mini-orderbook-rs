@@ -37,7 +37,10 @@ fn resting_orders_form_spread() {
     assert_eq!(ob.best_bid(), Some(Price::new(100)));
     assert_eq!(ob.best_ask(), Some(Price::new(101)));
     assert_eq!(ob.spread(), Some(Price::new(1)));
-    assert_eq!(ob.depth(Side::Sell), vec![(Price::new(101), Quantity::new(20))]);
+    assert_eq!(
+        ob.depth(Side::Sell),
+        vec![(Price::new(101), Quantity::new(20))]
+    );
 }
 
 #[test]
@@ -65,7 +68,10 @@ fn market_buy_walks_ask_levels() {
         ]
     );
     assert_eq!(ob.status(3), Some(OrderStatus::Filled));
-    assert_eq!(ob.depth(Side::Sell), vec![(Price::new(102), Quantity::new(10))]);
+    assert_eq!(
+        ob.depth(Side::Sell),
+        vec![(Price::new(102), Quantity::new(10))]
+    );
 }
 
 #[test]
@@ -95,7 +101,10 @@ fn price_time_priority() {
     ob.submit(limit(1, Side::Sell, 100, 10, 1));
     ob.submit(limit(2, Side::Sell, 100, 10, 2));
     let (fills, _) = ob.submit(market(3, Side::Buy, 10));
-    assert_eq!(fills[0].resting_id, 1, "earlier resting order must fill first");
+    assert_eq!(
+        fills[0].resting_id, 1,
+        "earlier resting order must fill first"
+    );
     assert_eq!(ob.status(1), Some(OrderStatus::Filled));
     assert_eq!(ob.status(2), Some(OrderStatus::Accepted));
 }
@@ -272,4 +281,61 @@ fn post_only_market_rejected() {
     let (fills, rej) = ob.submit(with_post_only(market(2, Side::Buy, 5)));
     assert!(fills.is_empty());
     assert!(rej.is_some());
+}
+
+#[test]
+fn duplicate_client_order_id_is_rejected_without_disturbing_original_order() {
+    let mut ob = OrderBook::new();
+    ob.submit(limit(1, Side::Buy, 100, 10, 1));
+
+    let (fills, rejection) = ob.submit(limit(1, Side::Sell, 101, 5, 2));
+
+    assert!(fills.is_empty());
+    assert_eq!(
+        rejection
+            .expect("duplicate client order ID must be rejected")
+            .reason,
+        "duplicate client order id"
+    );
+    assert_eq!(ob.best_bid(), Some(Price::new(100)));
+    assert!(
+        ob.cancel(1),
+        "the original resting order must remain cancelable"
+    );
+}
+
+#[test]
+fn limit_order_without_price_is_rejected_instead_of_panicking() {
+    let mut ob = OrderBook::new();
+    let mut order = limit(1, Side::Buy, 100, 10, 1);
+    order.price = None;
+
+    let (fills, rejection) = ob.submit(order);
+
+    assert!(fills.is_empty());
+    assert_eq!(
+        rejection
+            .expect("limit order without a price must be rejected")
+            .reason,
+        "limit order requires price"
+    );
+    assert_eq!(ob.status(1), Some(OrderStatus::Rejected));
+}
+
+#[test]
+fn market_order_with_price_is_rejected() {
+    let mut ob = OrderBook::new();
+    let mut order = market(1, Side::Buy, 10);
+    order.price = Some(Price::new(100));
+
+    let (fills, rejection) = ob.submit(order);
+
+    assert!(fills.is_empty());
+    assert_eq!(
+        rejection
+            .expect("market order with a price must be rejected")
+            .reason,
+        "market order must not carry price"
+    );
+    assert_eq!(ob.status(1), Some(OrderStatus::Rejected));
 }

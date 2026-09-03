@@ -1,0 +1,16 @@
+//! Deterministic matching-engine protocol and engine layers.
+
+mod engine;
+mod load;
+mod nats;
+mod protocol;
+mod runtime;
+
+pub use engine::{Engine, EngineError};
+pub use load::{run_load, LatencyMetrics, LoadConfig, LoadError, LoadResult};
+pub use nats::{
+    CommandEnvelope, EventEnvelope, NatsAdapter, NatsAdapterMetrics, NatsAdapterMetricsSnapshot,
+    NatsSubjects, WireCommand, WireEvent, WireOrder, WireOrderType, WireSide, WireTif,
+};
+pub use protocol::{Command, Event, SequencedCommand, SequencedEvent};
+pub use runtime::{EngineHandle, EngineRunner, RunnerConfigError, RunnerMetrics, SubmitError};

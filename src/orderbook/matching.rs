@@ -2,16 +2,40 @@
 //! 与 `super` 的只读查询对称——这里掌握簿的全部可变权力。
 //! 同价队列是侵入式双向链表，成交/撤单出队均为 O(1) 指针操作。
 
-use crate::types::{Fill, Order, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce};
 use super::{NodeId, OrderBook, OrderState};
+use crate::types::{
+    Fill, Order, OrderStatus, OrderType, Price, Quantity, Reject, Side, TimeInForce,
+};
 
 /// 提交订单，订单生命周期的入口：预检 -> 撮合 -> 挂簿。
 /// 返回（成交列表, 拒单原因）互斥：被拒则不产生任何成交。
 pub fn submit(ob: &mut OrderBook, order: Order) -> (Vec<Fill>, Option<Reject>) {
+    // 客户订单号是台账主键。重复提交不能覆盖已挂簿订单的反向索引，
+    // 因此只返回拒单回报，不写入台账。
+    if ob.orders.contains_key(&order.client_order_id) {
+        return reject_untracked(order.client_order_id, "duplicate client order id");
+    }
+
     // 预检 1：零量直接拒单。真实系统这里是一整排检查
     // （tick 对齐、限额、会话状态等），台账同步记 Rejected。
     if order.qty.get() == 0 {
         return reject(ob, order.client_order_id, "zero quantity");
+    }
+
+    // 订单类型与价格字段必须匹配。公共 Order 目前允许构造非法组合，
+    // 所以边界处返回拒单，而不是在限价分支 panic 或忽略市价单价格。
+    match (order.order_type, order.price) {
+        (OrderType::Limit, None) => {
+            return reject(ob, order.client_order_id, "limit order requires price")
+        }
+        (OrderType::Market, Some(_)) => {
+            return reject(
+                ob,
+                order.client_order_id,
+                "market order must not carry price",
+            )
+        }
+        _ => {}
     }
 
     match order.order_type {
@@ -30,7 +54,8 @@ pub fn submit(ob: &mut OrderBook, order: Order) -> (Vec<Fill>, Option<Reject>) {
                 return reject(ob, order.client_order_id, "FOK cannot fill fully");
             }
             // limit=None 撮合：不限价，按对面最优价顺序吃。
-            let (fills, remaining) = match_against(ob, order.side, order.client_order_id, None, order.qty);
+            let (fills, remaining) =
+                match_against(ob, order.side, order.client_order_id, None, order.qty);
             // 市价单剩余量作废、绝不挂簿（不做 partial-market 挂单）。
             let status = if remaining.get() == 0 {
                 OrderStatus::Filled
@@ -43,25 +68,32 @@ pub fn submit(ob: &mut OrderBook, order: Order) -> (Vec<Fill>, Option<Reject>) {
         }
         // 限价单路径：限价内吃单，剩余量处理由 tif/post_only 决定。
         OrderType::Limit => {
-            // 限价单必须带价。练习版用 Option + expect；
-            // 更严格的建模是把市价/限价拆成两种结构体，让错配无法表示。
-            let limit = order.price.expect("limit order must carry a price");
+            // 已在入口校验过 `Limit` 必带价格。
+            let limit = order.price.expect("validated limit order has a price");
             // 预检 3：post-only 不得与簿交叉——会立即成交就违背 maker-only。
             if order.post_only && !crossable_levels(ob, order.side, Some(limit)).is_empty() {
                 return reject(ob, order.client_order_id, "post-only would cross book");
             }
             // 预检 4：FOK 要求整单立即可成，否则整单拒掉（不允许部分成交）。
-            if order.tif == TimeInForce::Fok && available_qty(ob, order.side, Some(limit)) < order.qty
+            if order.tif == TimeInForce::Fok
+                && available_qty(ob, order.side, Some(limit)) < order.qty
             {
                 return reject(ob, order.client_order_id, "FOK cannot fill fully");
             }
             // 撮合：只吃限价内可成交的价位。
-            let (fills, remaining) =
-                match_against(ob, order.side, order.client_order_id, Some(limit), order.qty);
+            let (fills, remaining) = match_against(
+                ob,
+                order.side,
+                order.client_order_id,
+                Some(limit),
+                order.qty,
+            );
             if remaining.get() == 0 {
                 // 完全成交：台账直接进终态，不挂簿。
-                ob.orders
-                    .insert(order.client_order_id, OrderState::Terminal(OrderStatus::Filled));
+                ob.orders.insert(
+                    order.client_order_id,
+                    OrderState::Terminal(OrderStatus::Filled),
+                );
                 (fills, None)
             } else if order.tif == TimeInForce::Ioc {
                 // IOC：剩余量作废撤销、绝不挂簿（零成交时即"立即取消"）。
@@ -138,6 +170,17 @@ fn reject(ob: &mut OrderBook, order_id: u64, reason: &str) -> (Vec<Fill>, Option
     )
 }
 
+/// 对重复订单号等不可写台账的情况返回拒单。
+fn reject_untracked(order_id: u64, reason: &str) -> (Vec<Fill>, Option<Reject>) {
+    (
+        vec![],
+        Some(Reject {
+            order_id,
+            reason: reason.into(),
+        }),
+    )
+}
+
 /// 只读范围查询：aggressor 在限价内可成交的价位（含空价位需调用方过滤），
 /// 成交顺序 = 返回顺序（买方升序吃最便宜、卖方降序吃最高价）。
 /// limit=None 表示不限价（市价单），返回对面全部价位。
@@ -188,7 +231,7 @@ fn match_against(
         };
         crossable_levels(ob, side, limit)
             .into_iter()
-            .filter(|p| book.levels.get(p).map_or(false, |lv| lv.live_qty.get() > 0))
+            .filter(|p| book.levels.get(p).is_some_and(|lv| lv.live_qty.get() > 0))
             .collect()
     };
     let book = match side {
