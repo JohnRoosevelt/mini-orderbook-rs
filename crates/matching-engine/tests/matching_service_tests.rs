@@ -102,3 +102,18 @@ async fn matching_service_reconnects_and_publishes_events() {
     nats.wait().unwrap();
     fs::remove_file(journal_path).unwrap();
 }
+
+#[test]
+fn matching_service_refuses_to_start_with_corrupted_journal() {
+    let journal_path = std::env::temp_dir().join(format!(
+        "matching-service-corrupted-{}.jsonl",
+        std::process::id()
+    ));
+    fs::write(&journal_path, b"not-json\n").unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_matching-service"))
+        .env("ENGINE_JOURNAL_PATH", &journal_path)
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    fs::remove_file(journal_path).unwrap();
+}
