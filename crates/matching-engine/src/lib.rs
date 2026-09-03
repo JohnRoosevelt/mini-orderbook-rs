@@ -1,6 +1,7 @@
 //! Deterministic matching-engine protocol and engine layers.
 
 mod engine;
+mod journal;
 mod load;
 mod nats;
 mod protocol;
@@ -8,6 +9,7 @@ mod risk;
 mod runtime;
 
 pub use engine::{Engine, EngineError};
+pub use journal::{CommandJournal, JournalError};
 pub use load::{run_load, LatencyMetrics, LoadConfig, LoadError, LoadResult};
 pub use nats::{
     CommandEnvelope, EventEnvelope, NatsAdapter, NatsAdapterMetrics, NatsAdapterMetricsSnapshot,
