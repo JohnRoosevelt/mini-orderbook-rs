@@ -2,9 +2,10 @@
 
 ## Goal
 
-Create a single-instrument pre-trade risk service. It accepts client order
-requests, validates them against a configured notional limit and the latest
-market quote, and forwards only accepted commands to the matching engine.
+Create a single-instrument pre-trade risk package inside `matching-engine`. It
+accepts client order requests, validates them against a configured notional
+limit and the latest market quote, and forwards only accepted commands to the
+matching engine boundary.
 
 ## Message Contract
 
@@ -40,7 +41,7 @@ Each accepted request publishes one `risk.events` acceptance and one unchanged
 
 ## Reliability and Observability
 
-The service is single-threaded per instrument and preserves request sequence.
+The package is single-threaded per instrument and preserves request sequence.
 It keeps counters for quotes received, requests received, accepted, rejected,
 and invalid messages. The initial implementation uses core NATS only; it does
 not claim durable replay or exactly-once delivery.

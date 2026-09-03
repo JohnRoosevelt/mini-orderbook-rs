@@ -4,6 +4,7 @@ mod engine;
 mod load;
 mod nats;
 mod protocol;
+mod risk;
 mod runtime;
 
 pub use engine::{Engine, EngineError};
@@ -13,4 +14,5 @@ pub use nats::{
     NatsSubjects, WireCommand, WireEvent, WireOrder, WireOrderType, WireSide, WireTif,
 };
 pub use protocol::{Command, Event, SequencedCommand, SequencedEvent};
+pub use risk::{Quote, RiskConfig, RiskDecision, RiskEngine, RiskReject};
 pub use runtime::{EngineHandle, EngineRunner, RunnerConfigError, RunnerMetrics, SubmitError};
