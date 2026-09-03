@@ -1,9 +1,10 @@
 use mini_orderbook::{OrderType, Side};
+use serde::{Deserialize, Serialize};
 
 use crate::{Command, SequencedCommand};
 
 /// Latest normalized top-of-book quote for one instrument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quote {
     pub ts_ns: u64,
     pub bid_ticks: u64,

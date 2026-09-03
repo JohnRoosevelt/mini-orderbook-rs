@@ -14,5 +14,7 @@ pub use nats::{
     NatsSubjects, WireCommand, WireEvent, WireOrder, WireOrderType, WireSide, WireTif,
 };
 pub use protocol::{Command, Event, SequencedCommand, SequencedEvent};
-pub use risk::{Quote, RiskConfig, RiskDecision, RiskEngine, RiskReject};
+pub use risk::{
+    Quote, RiskAdapter, RiskConfig, RiskDecision, RiskEngine, RiskEvent, RiskReject, RiskSubjects,
+};
 pub use runtime::{EngineHandle, EngineRunner, RunnerConfigError, RunnerMetrics, SubmitError};
